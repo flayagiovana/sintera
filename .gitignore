@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+
+.env
+.env.*
+!.env.example
+
+.vercel
+*.log
+npm-debug.log*
+coverage/
+.DS_Store
+Thumbs.db
