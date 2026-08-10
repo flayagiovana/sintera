@@ -57,7 +57,8 @@ supabase/
     0003_access_tables.sql            advisor_profiles, consents, audit_log
     0004_invitations.sql              invitations
 src/
-  lib/env.ts                          validação de variáveis de ambiente (Zod)
+  lib/env.ts                          schema e parseEnv — puro, sem efeito colateral
+  lib/env.server.ts                   o objeto env já validado — SÓ servidor
   lib/mailer.ts                       envio de e-mail: driver console ou Resend
   db/client.ts                        cliente Supabase por request — respeita RLS
   db/admin.ts                         cliente service_role — ÚNICO lugar autorizado
@@ -90,13 +91,13 @@ vitest.config.ts
 
 **Files:**
 - Create: `package.json`, `tsconfig.json`, `next.config.ts`, `eslint.config.mjs`, `vitest.config.ts`, `.env.example`
-- Create: `src/lib/env.ts`
+- Create: `src/lib/env.ts`, `src/lib/env.server.ts`
 - Create: `src/app/layout.tsx`, `src/app/page.tsx`, `src/app/globals.css`
 - Test: `tests/lib/env.test.ts`
 
 **Interfaces:**
 - Consumes: nada
-- Produces: `parseEnv(source: Record<string, string | undefined>): Env` e o objeto `env: Env` em `src/lib/env.ts`. O tipo `Env` tem os campos `NEXT_PUBLIC_SUPABASE_URL: string`, `NEXT_PUBLIC_SUPABASE_ANON_KEY: string`, `SUPABASE_SERVICE_ROLE_KEY: string`, `EMAIL_DRIVER: 'console' | 'resend'`, `RESEND_API_KEY?: string`, `EMAIL_FROM: string`, `APP_URL: string`.
+- Produces: `parseEnv(source: Record<string, string | undefined>): Env` e o tipo `Env` em `src/lib/env.ts` — módulo **puro**, sem efeito colateral, importável por qualquer teste. E o objeto já validado `env: Env` em `src/lib/env.server.ts` — módulo **só de servidor**, que valida no momento do import. Todo consumidor de produção importa `@/lib/env.server`; testes de unidade importam `@/lib/env`. O tipo `Env` tem os campos `NEXT_PUBLIC_SUPABASE_URL: string`, `NEXT_PUBLIC_SUPABASE_ANON_KEY: string`, `SUPABASE_SERVICE_ROLE_KEY: string`, `EMAIL_DRIVER: 'console' | 'resend'`, `RESEND_API_KEY?: string`, `EMAIL_FROM: string`, `APP_URL: string`.
 
 - [ ] **Step 1: Criar o projeto Next.js**
 
@@ -227,7 +228,18 @@ describe('parseEnv', () => {
 Run: `npm run test -- tests/lib/env.test.ts`
 Expected: FAIL — `Failed to resolve import "@/lib/env"`
 
-- [ ] **Step 8: Implementar `src/lib/env.ts`**
+- [ ] **Step 8: Implementar `src/lib/env.ts` e `src/lib/env.server.ts`**
+
+São dois arquivos de propósito. `env.ts` é **puro**: define o schema e exporta uma
+função. Nada acontece ao importá-lo, então o teste unitário consegue exercitar
+`parseEnv` sem que exista qualquer variável de ambiente.
+
+`env.server.ts` é onde mora o efeito colateral: ele valida `process.env` no momento
+do import e falha alto se algo estiver faltando. O sufixo `.server` no nome é o
+aviso — é esse arquivo que carrega segredos, e é ele que código de cliente jamais
+pode importar.
+
+`src/lib/env.ts`:
 
 ```ts
 import { z } from 'zod';
@@ -259,9 +271,21 @@ export function parseEnv(source: Record<string, string | undefined>): Env {
   }
   return resultado.data;
 }
+```
+
+`src/lib/env.server.ts`:
+
+```ts
+import { parseEnv, type Env } from '@/lib/env';
 
 /**
- * Só pode ser importado em código de servidor. Contém segredos.
+ * Variáveis de ambiente validadas.
+ *
+ * ⚠️ SÓ SERVIDOR. Contém segredos. Importar este módulo de um componente de
+ * cliente é uma falha de segurança — há um teste que verifica isso.
+ *
+ * A validação roda no import: se faltar alguma variável, a aplicação não sobe.
+ * Falhar no boot é melhor do que falhar na primeira requisição de um cliente.
  */
 export const env: Env = parseEnv(process.env);
 ```
@@ -1396,7 +1420,7 @@ Criar `src/db/client.ts`:
 ```ts
 import { createServerClient as createSSRClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
-import { env } from '@/lib/env';
+import { env } from '@/lib/env.server';
 
 /**
  * Cliente Supabase autenticado com a sessão do usuário.
@@ -1432,7 +1456,7 @@ Criar `src/db/admin.ts`:
 
 ```ts
 import { createClient } from '@supabase/supabase-js';
-import { env } from '@/lib/env';
+import { env } from '@/lib/env.server';
 
 /**
  * ⚠️ Cliente com service_role. IGNORA row level security.
@@ -2046,7 +2070,7 @@ Criar `src/lib/mailer.ts`:
 
 ```ts
 import { Resend } from 'resend';
-import { env } from '@/lib/env';
+import { env } from '@/lib/env.server';
 
 export type EmailInput = {
   para: string;
@@ -2131,7 +2155,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { createAdminClient } from '@/db/admin';
 import { enviarEmail } from '@/lib/mailer';
-import { env } from '@/lib/env';
+import { env } from '@/lib/env.server';
 import type { AuthContext } from '@/auth/context';
 
 const VALIDADE_DIAS = 7;
@@ -2461,7 +2485,7 @@ describe('restrição do cliente service_role', () => {
 
       const usaSegredo =
         /process\.env\.(?!NEXT_PUBLIC_)[A-Z_]+/.test(conteudo) ||
-        /from\s+['"]@\/lib\/env['"]/.test(conteudo);
+        /from\s+['"]@\/lib\/env\.server['"]/.test(conteudo);
 
       if (usaSegredo) infratores.push(relative(RAIZ, arquivo).split(sep).join('/'));
     }

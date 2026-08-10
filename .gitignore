@@ -14,3 +14,7 @@ npm-debug.log*
 coverage/
 .DS_Store
 Thumbs.db
+
+# typescript / next.js gerados
+*.tsbuildinfo
+next-env.d.ts
