@@ -2633,6 +2633,39 @@ git commit -m "test(security): guarda de import do service_role e scanner de seg
 
 ---
 
+## Checkpoint: revisão completa da branch — antes de qualquer deploy
+
+**Emenda ao plano (2026-08-10), a pedido da fundadora.** A revisão do conjunto
+rodava originalmente no fim de tudo, depois da Tarefa 9. Isso é tarde demais:
+revisar o código depois que ele já está em produção inverte a ordem de quem
+protege o quê. A revisão passa a rodar **aqui**, entre a Tarefa 8 e a Tarefa 9.
+
+Nada vai a produção sem que o conjunto tenha sido revisado.
+
+As revisões por tarefa são de escopo estreito — cada uma vê apenas o que aquela
+tarefa mudou. Elas não conseguem enxergar uma política de RLS que faz sentido
+sozinha mas abre uma brecha quando combinada com outra. Essa é a classe de
+defeito que só a revisão do conjunto pega, e é exatamente a classe que mais
+importa neste produto.
+
+**Neste ponto o controlador PARA e avisa a fundadora.** Ela pode acionar:
+
+- `/code-review ultra` — revisão profunda multiagente da branch inteira.
+- `/security-review` — revisão de segurança das mudanças da branch.
+
+Ambos são acionados por ela, não pelo agente.
+
+**Critérios para liberar a Tarefa 9:**
+
+- [ ] Revisão whole-branch sem achados Critical ou Important em aberto.
+- [ ] Achados menores adiados triados: cada um corrigido ou registrado com a
+      justificativa de por que não bloqueia o merge.
+- [ ] `npm run lint && npm run typecheck && npm run test && npm run build` passando.
+- [ ] Os testes de isolamento entre organizações verificados como capazes de
+      detectar um vazamento real, não apenas passando (Tarefa 5, Step 3).
+
+---
+
 ## Task 9: Integração contínua e deploy
 
 **Files:**
