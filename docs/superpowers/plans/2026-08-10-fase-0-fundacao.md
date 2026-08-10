@@ -1,0 +1,2889 @@
+# Fase 0 — Fundação: Plano de Implementação
+
+> **Para agentes executores:** SUB-SKILL OBRIGATÓRIA: use `superpowers:subagent-driven-development` (recomendado) ou `superpowers:executing-plans` para implementar tarefa a tarefa. Os passos usam checkbox (`- [ ]`) para acompanhamento.
+
+**Goal:** Entregar a fundação de segurança e entrega contínua do Sintera — autenticação, organizações, papéis, isolamento por RLS testado, e deploy automático — sem nenhuma funcionalidade de produto.
+
+**Architecture:** Monólito Next.js (App Router, TypeScript) sobre Supabase. O isolamento entre organizações é aplicado por Row Level Security no Postgres; a aplicação apenas resolve o contexto de autorização e delega. O cliente `service_role` existe em um único arquivo, protegido por teste. Os testes de RLS rodam direto contra o Postgres local via `pg`, assumindo a identidade de um usuário através de `request.jwt.claims` — rápidos, determinísticos e sem passar pela camada HTTP.
+
+**Tech Stack:** Next.js 15 (App Router) · React 19 · TypeScript 5 (strict) · Tailwind CSS 4 · Supabase (Postgres 15, Auth, CLI local via Docker) · `@supabase/ssr` · Vitest 3 · `pg` · Zod 4 · Resend · GitHub Actions · Vercel
+
+---
+
+## Global Constraints
+
+Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada tarefa as incluem implicitamente.
+
+- **Toda tabela em `public` tem `enable row level security`.** Sem exceção. Há um teste que varre o catálogo do Postgres e falha se alguma escapar.
+- **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
+- **Nenhum segredo pode chegar ao navegador.** Somente variáveis com prefixo `NEXT_PUBLIC_` são expostas. `scripts/check-bundle-secrets.mjs` varre o build e falha se um valor secreto aparecer.
+- **O papel do usuário nunca vem do cliente.** `papel_plataforma` é sempre `'owner'` na criação; qualquer outro valor é atribuído server-side a partir de um convite ou por migration.
+- **Funções SQL auxiliares usadas em políticas RLS são `security definer`, `stable`, com `set search_path = ''`** e referenciam tabelas com nome totalmente qualificado (`public.x`). É isso que evita recursão infinita de políticas.
+- **TypeScript em modo `strict`.** Sem `any` implícito, sem `@ts-ignore`.
+- **Nomes de tabelas, colunas e estados seguem `docs/DOMAIN_MODEL.md` exatamente.**
+- **Todo texto de interface em português brasileiro.**
+- Comandos padrão: `npm run lint` · `npm run typecheck` · `npm run test` · `npm run build`
+- Migrations ficam em `supabase/migrations/`, numeradas e nunca editadas depois de aplicadas em produção. Correções entram como nova migration.
+
+---
+
+## Pré-requisitos manuais da fundadora
+
+Estas etapas exigem contas e não podem ser feitas pelo agente. **A Tarefa 1 pode começar sem elas**; a Tarefa 2 exige o item 1; a Tarefa 9 exige todos.
+
+1. **Docker Desktop instalado e rodando** (necessário para o Supabase local). https://docker.com
+2. **Conta GitHub** e um repositório privado vazio chamado `sintera`.
+3. **Conta Supabase** com um projeto criado na região **South America (São Paulo)**. Guardar: URL do projeto, `anon key`, `service_role key`, senha do banco, e o *project ref*.
+4. **Conta Vercel** conectada ao repositório GitHub.
+5. **Conta Resend** com um domínio verificado (ou usar o domínio de teste `onboarding@resend.dev` no início). Guardar a API key.
+
+Nenhuma chave deve ser colada em arquivo versionado. Elas vão em `.env.local` (ignorado pelo git) e nos *secrets* do GitHub e da Vercel.
+
+---
+
+## Estrutura de arquivos
+
+```
+.github/workflows/ci.yml              lint, typecheck, testes, build, scan de segredos
+.env.example                          nomes das variáveis, sem valores
+scripts/
+  write-test-env.mjs                  gera .env.test a partir do supabase local
+  check-bundle-secrets.mjs            varre o build atrás de valores secretos
+supabase/
+  config.toml                         configuração do Supabase local
+  migrations/
+    0001_organizations.sql            organizations + RLS
+    0002_users_and_members.sql        users, org_members, funções auxiliares, trigger
+    0003_access_tables.sql            advisor_profiles, consents, audit_log
+    0004_invitations.sql              invitations
+src/
+  lib/env.ts                          validação de variáveis de ambiente (Zod)
+  lib/mailer.ts                       envio de e-mail: driver console ou Resend
+  db/client.ts                        cliente Supabase por request — respeita RLS
+  db/admin.ts                         cliente service_role — ÚNICO lugar autorizado
+  auth/context.ts                     getAuthContext(): { userId, role, orgIds }
+  auth/actions.ts                     server actions de login e logout
+  modules/admin/organizations.ts      criar organização (admin)
+  modules/auth/invitations.ts         criar e aceitar convite
+  app/layout.tsx                      layout raiz
+  app/login/page.tsx                  formulário de login
+  app/convite/[token]/page.tsx        aceite de convite
+  app/(app)/layout.tsx                layout autenticado
+  app/(app)/inicio/page.tsx           página inicial autenticada
+  middleware.ts                       renovação de sessão + proteção de rotas
+tests/
+  helpers/db.ts                       conexão pg, asUser(), resetDb(), createTestUser()
+  lib/env.test.ts
+  db/rls-enabled.test.ts              guarda de catálogo: toda tabela com RLS
+  db/users.test.ts                    espelho auth→public, papel não escalável
+  db/isolation.test.ts                matriz genérica de isolamento entre organizações
+  db/invitations.test.ts              ciclo de vida do convite
+  security/admin-import.test.ts       restrição de import do service_role
+vitest.config.ts
+```
+
+**Responsabilidade por arquivo:** `db/client.ts` e `db/admin.ts` são os dois únicos pontos de acesso ao banco, e a diferença entre eles é a fronteira de segurança inteira. `auth/context.ts` é o único lugar que decide quem é o usuário. Nenhum componente de página fala com o banco diretamente.
+
+---
+
+## Task 1: Bootstrap do projeto
+
+**Files:**
+- Create: `package.json`, `tsconfig.json`, `next.config.ts`, `eslint.config.mjs`, `vitest.config.ts`, `.env.example`
+- Create: `src/lib/env.ts`
+- Create: `src/app/layout.tsx`, `src/app/page.tsx`, `src/app/globals.css`
+- Test: `tests/lib/env.test.ts`
+
+**Interfaces:**
+- Consumes: nada
+- Produces: `parseEnv(source: Record<string, string | undefined>): Env` e o objeto `env: Env` em `src/lib/env.ts`. O tipo `Env` tem os campos `NEXT_PUBLIC_SUPABASE_URL: string`, `NEXT_PUBLIC_SUPABASE_ANON_KEY: string`, `SUPABASE_SERVICE_ROLE_KEY: string`, `EMAIL_DRIVER: 'console' | 'resend'`, `RESEND_API_KEY?: string`, `EMAIL_FROM: string`, `APP_URL: string`.
+
+- [ ] **Step 1: Criar o projeto Next.js**
+
+Rodar na pasta do projeto (que já contém `docs/` e `CLAUDE.md`):
+
+```bash
+npx create-next-app@latest . --typescript --tailwind --eslint --app --src-dir --import-alias "@/*" --no-turbopack --use-npm
+```
+
+Responder **Yes** para sobrescrever arquivos se perguntado sobre conflito — os arquivos de `docs/` não são tocados. Se o instalador recusar por a pasta não estar vazia, criar em `../sintera-tmp` e mover o conteúdo para cá, preservando `docs/`, `CLAUDE.md`, `.git` e `.gitignore`.
+
+- [ ] **Step 2: Instalar as dependências restantes**
+
+```bash
+npm install @supabase/supabase-js @supabase/ssr zod resend
+npm install -D vitest @vitest/coverage-v8 pg @types/pg dotenv tsx
+```
+
+- [ ] **Step 3: Endurecer o TypeScript**
+
+Em `tsconfig.json`, dentro de `compilerOptions`, garantir:
+
+```json
+{
+  "strict": true,
+  "noUncheckedIndexedAccess": true,
+  "noImplicitOverride": true,
+  "forceConsistentCasingInFileNames": true
+}
+```
+
+- [ ] **Step 4: Configurar o Vitest**
+
+Criar `vitest.config.ts`:
+
+```ts
+import { defineConfig } from 'vitest/config';
+import { resolve } from 'node:path';
+
+export default defineConfig({
+  test: {
+    environment: 'node',
+    include: ['tests/**/*.test.ts'],
+    setupFiles: ['tests/setup.ts'],
+    hookTimeout: 30_000,
+    testTimeout: 30_000,
+    fileParallelism: false,
+  },
+  resolve: {
+    alias: { '@': resolve(__dirname, 'src') },
+  },
+});
+```
+
+`fileParallelism: false` é deliberado: os testes de banco compartilham um único Postgres local e truncam tabelas entre si.
+
+Criar `tests/setup.ts`:
+
+```ts
+import { config } from 'dotenv';
+
+config({ path: '.env.test', quiet: true });
+```
+
+- [ ] **Step 5: Definir os scripts do `package.json`**
+
+```json
+{
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:env": "node scripts/write-test-env.mjs",
+    "db:start": "supabase start",
+    "db:stop": "supabase stop",
+    "db:reset": "supabase db reset",
+    "check:secrets": "node scripts/check-bundle-secrets.mjs"
+  }
+}
+```
+
+- [ ] **Step 6: Escrever o teste que falha**
+
+Criar `tests/lib/env.test.ts`:
+
+```ts
+import { describe, expect, it } from 'vitest';
+import { parseEnv } from '@/lib/env';
+
+const base = {
+  NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321',
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: 'anon-key',
+  SUPABASE_SERVICE_ROLE_KEY: 'service-key',
+  EMAIL_DRIVER: 'console',
+  EMAIL_FROM: 'Sintera <ola@sintera.app>',
+  APP_URL: 'http://localhost:3000',
+};
+
+describe('parseEnv', () => {
+  it('aceita um ambiente completo', () => {
+    const env = parseEnv(base);
+    expect(env.EMAIL_DRIVER).toBe('console');
+    expect(env.APP_URL).toBe('http://localhost:3000');
+  });
+
+  it('recusa quando falta uma variável obrigatória', () => {
+    const incompleto = { ...base, SUPABASE_SERVICE_ROLE_KEY: undefined };
+    expect(() => parseEnv(incompleto)).toThrow(/SUPABASE_SERVICE_ROLE_KEY/);
+  });
+
+  it('exige RESEND_API_KEY quando o driver de e-mail é resend', () => {
+    const semChave = { ...base, EMAIL_DRIVER: 'resend' };
+    expect(() => parseEnv(semChave)).toThrow(/RESEND_API_KEY/);
+  });
+
+  it('recusa um driver de e-mail desconhecido', () => {
+    expect(() => parseEnv({ ...base, EMAIL_DRIVER: 'smtp' })).toThrow();
+  });
+});
+```
+
+- [ ] **Step 7: Rodar o teste e confirmar que falha**
+
+Run: `npm run test -- tests/lib/env.test.ts`
+Expected: FAIL — `Failed to resolve import "@/lib/env"`
+
+- [ ] **Step 8: Implementar `src/lib/env.ts`**
+
+```ts
+import { z } from 'zod';
+
+const schema = z
+  .object({
+    NEXT_PUBLIC_SUPABASE_URL: z.string().url(),
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: z.string().min(1),
+    SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+    EMAIL_DRIVER: z.enum(['console', 'resend']),
+    RESEND_API_KEY: z.string().min(1).optional(),
+    EMAIL_FROM: z.string().min(1),
+    APP_URL: z.string().url(),
+  })
+  .refine((v) => v.EMAIL_DRIVER !== 'resend' || Boolean(v.RESEND_API_KEY), {
+    message: 'RESEND_API_KEY é obrigatória quando EMAIL_DRIVER=resend',
+    path: ['RESEND_API_KEY'],
+  });
+
+export type Env = z.infer<typeof schema>;
+
+export function parseEnv(source: Record<string, string | undefined>): Env {
+  const resultado = schema.safeParse(source);
+  if (!resultado.success) {
+    const detalhes = resultado.error.issues
+      .map((i) => `${i.path.join('.')}: ${i.message}`)
+      .join('; ');
+    throw new Error(`Variáveis de ambiente inválidas — ${detalhes}`);
+  }
+  return resultado.data;
+}
+
+/**
+ * Só pode ser importado em código de servidor. Contém segredos.
+ */
+export const env: Env = parseEnv(process.env);
+```
+
+- [ ] **Step 9: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/lib/env.test.ts`
+Expected: PASS — 4 testes
+
+- [ ] **Step 10: Criar `.env.example`**
+
+```bash
+# Supabase — copie de Settings > API no painel do projeto
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+
+# E-mail — use console em desenvolvimento
+EMAIL_DRIVER=console
+RESEND_API_KEY=
+EMAIL_FROM=Sintera <ola@exemplo.com>
+
+# Aplicação
+APP_URL=http://localhost:3000
+```
+
+- [ ] **Step 11: Rodar lint, typecheck e testes**
+
+Run: `npm run lint && npm run typecheck && npm run test`
+Expected: os três passam. Corrigir o que aparecer antes de seguir.
+
+- [ ] **Step 12: Commit**
+
+```bash
+git add -A
+git commit -m "chore: bootstrap do projeto Next.js com TypeScript strict, Vitest e validação de env"
+```
+
+---
+
+## Task 2: Supabase local, primeira tabela e a guarda de RLS
+
+**Files:**
+- Create: `supabase/config.toml` (gerado), `supabase/migrations/0001_organizations.sql`
+- Create: `scripts/write-test-env.mjs`
+- Create: `tests/helpers/db.ts`
+- Test: `tests/db/rls-enabled.test.ts`
+
+**Interfaces:**
+- Consumes: nada da Tarefa 1 além do ambiente de testes.
+- Produces: em `tests/helpers/db.ts` — `withServiceRole<T>(fn: (c: Client) => Promise<T>): Promise<T>`, `asUser<T>(userId: string, fn: (c: Client) => Promise<T>): Promise<T>`, `resetDb(): Promise<void>`, `createTestUser(email: string, metadata?: Record<string, unknown>): Promise<{ id: string; email: string }>`. Tabela `public.organizations` com colunas `id uuid`, `nome text`, `slug text`, `status text`, `created_at timestamptz`.
+
+- [ ] **Step 1: Inicializar o Supabase local**
+
+Com o Docker Desktop rodando:
+
+```bash
+npx supabase init
+npx supabase start
+```
+
+O comando `start` demora vários minutos na primeira vez. Ao final ele imprime as URLs e chaves locais. O Postgres fica em `postgresql://postgres:postgres@127.0.0.1:54322/postgres`.
+
+- [ ] **Step 2: Criar o script que gera o ambiente de testes**
+
+Criar `scripts/write-test-env.mjs`:
+
+```js
+import { execSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+
+const saida = execSync('npx supabase status -o env', { encoding: 'utf8' });
+
+const valores = new Map();
+for (const linha of saida.split('\n')) {
+  const m = linha.match(/^([A-Z_]+)="?([^"]*)"?$/);
+  if (m) valores.set(m[1], m[2]);
+}
+
+const obrigatorias = ['API_URL', 'ANON_KEY', 'SERVICE_ROLE_KEY', 'DB_URL'];
+const faltando = obrigatorias.filter((k) => !valores.get(k));
+if (faltando.length > 0) {
+  console.error(`supabase status não retornou: ${faltando.join(', ')}`);
+  console.error('O Supabase local está rodando? Tente: npm run db:start');
+  process.exit(1);
+}
+
+const conteudo = [
+  `SUPABASE_URL=${valores.get('API_URL')}`,
+  `NEXT_PUBLIC_SUPABASE_URL=${valores.get('API_URL')}`,
+  `NEXT_PUBLIC_SUPABASE_ANON_KEY=${valores.get('ANON_KEY')}`,
+  `SUPABASE_SERVICE_ROLE_KEY=${valores.get('SERVICE_ROLE_KEY')}`,
+  `TEST_DATABASE_URL=${valores.get('DB_URL')}`,
+  `EMAIL_DRIVER=console`,
+  `EMAIL_FROM=Sintera <ola@exemplo.com>`,
+  `APP_URL=http://localhost:3000`,
+  '',
+].join('\n');
+
+writeFileSync('.env.test', conteudo);
+console.log('.env.test gerado.');
+```
+
+Rodar: `npm run test:env`
+
+Confirmar que `.env.test` foi criado. Ele **não** deve ser versionado — `.env.*` já está no `.gitignore`.
+
+- [ ] **Step 3: Escrever o helper de banco para testes**
+
+Criar `tests/helpers/db.ts`:
+
+```ts
+import { Client } from 'pg';
+import { createClient } from '@supabase/supabase-js';
+
+const CONN =
+  process.env.TEST_DATABASE_URL ??
+  'postgresql://postgres:postgres@127.0.0.1:54322/postgres';
+
+/** Executa SQL como superusuário — ignora RLS. Use para preparar dados. */
+export async function withServiceRole<T>(fn: (c: Client) => Promise<T>): Promise<T> {
+  const c = new Client({ connectionString: CONN });
+  await c.connect();
+  try {
+    return await fn(c);
+  } finally {
+    await c.end();
+  }
+}
+
+/**
+ * Executa SQL assumindo a identidade de um usuário autenticado.
+ * As políticas RLS são aplicadas exatamente como em produção.
+ * Tudo roda numa transação que é sempre revertida.
+ */
+export async function asUser<T>(
+  userId: string,
+  fn: (c: Client) => Promise<T>,
+): Promise<T> {
+  const c = new Client({ connectionString: CONN });
+  await c.connect();
+  try {
+    await c.query('begin');
+    await c.query(
+      `select set_config(
+         'request.jwt.claims',
+         json_build_object('sub', $1::text, 'role', 'authenticated')::text,
+         true
+       )`,
+      [userId],
+    );
+    await c.query('set local role authenticated');
+    return await fn(c);
+  } finally {
+    await c.query('rollback').catch(() => undefined);
+    await c.end();
+  }
+}
+
+/** Lista as tabelas do schema public, exceto as internas de migration. */
+export async function publicTables(c: Client): Promise<string[]> {
+  const { rows } = await c.query<{ tablename: string }>(
+    `select tablename from pg_tables
+      where schemaname = 'public'
+        and tablename not like 'supabase_%'
+      order by tablename`,
+  );
+  return rows.map((r) => r.tablename);
+}
+
+/** Limpa todos os dados entre testes. */
+export async function resetDb(): Promise<void> {
+  await withServiceRole(async (c) => {
+    const tabelas = await publicTables(c);
+    if (tabelas.length > 0) {
+      const lista = tabelas.map((t) => `public."${t}"`).join(', ');
+      await c.query(`truncate ${lista} restart identity cascade`);
+    }
+    await c.query('delete from auth.users');
+  });
+}
+
+function adminAuth() {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) {
+    throw new Error('Rode `npm run test:env` antes dos testes de banco.');
+  }
+  return createClient(url, key, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+/** Cria um usuário real no Supabase Auth. Dispara os triggers de produção. */
+export async function createTestUser(
+  email: string,
+  metadata: Record<string, unknown> = {},
+): Promise<{ id: string; email: string }> {
+  const { data, error } = await adminAuth().auth.admin.createUser({
+    email,
+    password: 'senha-de-teste-123',
+    email_confirm: true,
+    user_metadata: metadata,
+  });
+  if (error) throw error;
+  return { id: data.user.id, email: data.user.email ?? email };
+}
+```
+
+- [ ] **Step 4: Escrever o teste que falha**
+
+Criar `tests/db/rls-enabled.test.ts`:
+
+```ts
+import { describe, expect, it } from 'vitest';
+import { publicTables, withServiceRole } from '../helpers/db';
+
+describe('guarda de RLS', () => {
+  it('toda tabela do schema public tem row level security habilitada', async () => {
+    const semRls = await withServiceRole(async (c) => {
+      const tabelas = await publicTables(c);
+      expect(tabelas.length).toBeGreaterThan(0);
+
+      const { rows } = await c.query<{ relname: string }>(
+        `select cls.relname
+           from pg_class cls
+           join pg_namespace ns on ns.oid = cls.relnamespace
+          where ns.nspname = 'public'
+            and cls.relkind = 'r'
+            and cls.relname not like 'supabase_%'
+            and cls.relrowsecurity = false
+          order by cls.relname`,
+      );
+      return rows.map((r) => r.relname);
+    });
+
+    expect(semRls).toEqual([]);
+  });
+
+  it('toda tabela do schema public tem ao menos uma política', async () => {
+    const semPolitica = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ tablename: string }>(
+        `select t.tablename
+           from pg_tables t
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and not exists (
+              select 1 from pg_policies p
+               where p.schemaname = 'public'
+                 and p.tablename = t.tablename
+            )
+          order by t.tablename`,
+      );
+      return rows.map((r) => r.tablename);
+    });
+
+    expect(semPolitica).toEqual([]);
+  });
+});
+```
+
+- [ ] **Step 5: Rodar o teste e confirmar que falha**
+
+Run: `npm run test -- tests/db/rls-enabled.test.ts`
+Expected: FAIL — `expected 0 to be greater than 0`, porque ainda não existe nenhuma tabela.
+
+- [ ] **Step 6: Criar a migration com a primeira tabela, sem RLS**
+
+Criar `supabase/migrations/0001_organizations.sql`:
+
+```sql
+create table public.organizations (
+  id          uuid primary key default gen_random_uuid(),
+  nome        text        not null check (length(trim(nome)) > 0),
+  slug        text        not null unique check (slug ~ '^[a-z0-9-]+$'),
+  status      text        not null default 'ativa'
+                          check (status in ('ativa', 'suspensa', 'encerrada')),
+  created_at  timestamptz not null default now()
+);
+```
+
+Aplicar: `npm run db:reset`
+
+- [ ] **Step 7: Rodar o teste e confirmar que falha pelo motivo certo**
+
+Run: `npm run test -- tests/db/rls-enabled.test.ts`
+Expected: FAIL — o primeiro teste agora reporta `expected [ 'organizations' ] to deeply equal []`. A guarda está funcionando: ela detectou uma tabela sem RLS.
+
+- [ ] **Step 8: Adicionar RLS e a política à migration**
+
+Acrescentar ao final de `supabase/migrations/0001_organizations.sql`:
+
+```sql
+alter table public.organizations enable row level security;
+
+-- Política provisória: ninguém acessa via cliente até a Tarefa 3 definir
+-- as funções de pertencimento. Escritas passam apenas por service_role,
+-- que ignora RLS por definição.
+create policy organizations_sem_acesso_cliente
+  on public.organizations
+  for select
+  using (false);
+```
+
+Aplicar: `npm run db:reset`
+
+- [ ] **Step 9: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/db/rls-enabled.test.ts`
+Expected: PASS — 2 testes
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add -A
+git commit -m "feat(db): supabase local, tabela organizations e guarda de RLS no catálogo"
+```
+
+---
+
+## Task 3: Usuários, membros de organização e funções de autorização
+
+**Files:**
+- Create: `supabase/migrations/0002_users_and_members.sql`
+- Test: `tests/db/users.test.ts`
+
+**Interfaces:**
+- Consumes: `tests/helpers/db.ts` (`asUser`, `withServiceRole`, `resetDb`, `createTestUser`), tabela `public.organizations`.
+- Produces:
+  - Tabela `public.users` — `id uuid` (FK para `auth.users`), `email text`, `nome text`, `papel_plataforma text` (`owner|advisor|admin`), `created_at timestamptz`.
+  - Tabela `public.org_members` — `org_id uuid`, `user_id uuid`, `papel text` (`owner|member`), chave primária composta.
+  - Funções SQL: `public.platform_role() returns text`, `public.is_admin() returns boolean`, `public.member_org_ids() returns setof uuid`, `public.has_org_access(alvo uuid) returns boolean`.
+
+- [ ] **Step 1: Escrever o teste que falha**
+
+Criar `tests/db/users.test.ts`:
+
+```ts
+import { beforeEach, describe, expect, it } from 'vitest';
+import { asUser, createTestUser, resetDb, withServiceRole } from '../helpers/db';
+
+async function criarOrg(nome: string, slug: string): Promise<string> {
+  return withServiceRole(async (c) => {
+    const { rows } = await c.query<{ id: string }>(
+      `insert into public.organizations (nome, slug) values ($1, $2) returning id`,
+      [nome, slug],
+    );
+    return rows[0]!.id;
+  });
+}
+
+async function vincular(orgId: string, userId: string, papel = 'owner') {
+  await withServiceRole(async (c) => {
+    await c.query(
+      `insert into public.org_members (org_id, user_id, papel) values ($1, $2, $3)`,
+      [orgId, userId, papel],
+    );
+  });
+}
+
+describe('users e org_members', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('espelha um novo usuário do auth para public.users', async () => {
+    const user = await createTestUser('ana@exemplo.com', { nome: 'Ana' });
+
+    const linha = await withServiceRole(async (c) => {
+      const { rows } = await c.query(
+        `select id, email, nome, papel_plataforma from public.users where id = $1`,
+        [user.id],
+      );
+      return rows[0];
+    });
+
+    expect(linha).toMatchObject({
+      id: user.id,
+      email: 'ana@exemplo.com',
+      nome: 'Ana',
+      papel_plataforma: 'owner',
+    });
+  });
+
+  it('ignora papel enviado pelo cliente no cadastro', async () => {
+    const user = await createTestUser('impostor@exemplo.com', {
+      nome: 'Impostor',
+      papel_plataforma: 'admin',
+    });
+
+    const papel = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ papel_plataforma: string }>(
+        `select papel_plataforma from public.users where id = $1`,
+        [user.id],
+      );
+      return rows[0]!.papel_plataforma;
+    });
+
+    expect(papel).toBe('owner');
+  });
+
+  it('permite ao usuário ler o próprio registro e nenhum outro', async () => {
+    const ana = await createTestUser('ana2@exemplo.com', { nome: 'Ana' });
+    await createTestUser('bruno@exemplo.com', { nome: 'Bruno' });
+
+    const visiveis = await asUser(ana.id, async (c) => {
+      const { rows } = await c.query<{ email: string }>(
+        `select email from public.users order by email`,
+      );
+      return rows.map((r) => r.email);
+    });
+
+    expect(visiveis).toEqual(['ana2@exemplo.com']);
+  });
+
+  it('permite ao admin ler todos os usuários', async () => {
+    const admin = await createTestUser('admin@exemplo.com', { nome: 'Admin' });
+    await createTestUser('cliente@exemplo.com', { nome: 'Cliente' });
+    await withServiceRole(async (c) => {
+      await c.query(
+        `update public.users set papel_plataforma = 'admin' where id = $1`,
+        [admin.id],
+      );
+    });
+
+    const total = await asUser(admin.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.users`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(total).toBe(2);
+  });
+
+  it('impede o usuário de alterar o próprio papel de plataforma', async () => {
+    const ana = await createTestUser('ana3@exemplo.com', { nome: 'Ana' });
+
+    // A cláusula `with check` da política faz o Postgres rejeitar a escrita,
+    // em vez de silenciosamente ignorá-la.
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `update public.users set papel_plataforma = 'admin' where id = $1`,
+          [ana.id],
+        );
+      }),
+    ).rejects.toThrow(/row-level security/i);
+
+    const papel = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ papel_plataforma: string }>(
+        `select papel_plataforma from public.users where id = $1`,
+        [ana.id],
+      );
+      return rows[0]!.papel_plataforma;
+    });
+
+    expect(papel).toBe('owner');
+  });
+
+  it('mostra ao membro apenas a própria organização', async () => {
+    const ana = await createTestUser('ana4@exemplo.com', { nome: 'Ana' });
+    const bruno = await createTestUser('bruno4@exemplo.com', { nome: 'Bruno' });
+    const orgA = await criarOrg('Empresa A', 'empresa-a');
+    const orgB = await criarOrg('Empresa B', 'empresa-b');
+    await vincular(orgA, ana.id);
+    await vincular(orgB, bruno.id);
+
+    const vistas = await asUser(ana.id, async (c) => {
+      const { rows } = await c.query<{ slug: string }>(
+        `select slug from public.organizations order by slug`,
+      );
+      return rows.map((r) => r.slug);
+    });
+
+    expect(vistas).toEqual(['empresa-a']);
+  });
+
+  it('impede o membro de se vincular a uma organização alheia', async () => {
+    const ana = await createTestUser('ana5@exemplo.com', { nome: 'Ana' });
+    const orgB = await criarOrg('Empresa B', 'empresa-b5');
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `insert into public.org_members (org_id, user_id, papel)
+           values ($1, $2, 'owner')`,
+          [orgB, ana.id],
+        );
+      }),
+    ).rejects.toThrow(/row-level security/i);
+  });
+});
+```
+
+- [ ] **Step 2: Rodar o teste e confirmar que falha**
+
+Run: `npm run test -- tests/db/users.test.ts`
+Expected: FAIL — `relation "public.users" does not exist`
+
+- [ ] **Step 3: Escrever a migration**
+
+Criar `supabase/migrations/0002_users_and_members.sql`:
+
+```sql
+-- ---------------------------------------------------------------------------
+-- Espelho de auth.users
+-- ---------------------------------------------------------------------------
+create table public.users (
+  id                uuid primary key references auth.users (id) on delete cascade,
+  email             text        not null,
+  nome              text        not null default '',
+  papel_plataforma  text        not null default 'owner'
+                                check (papel_plataforma in ('owner', 'advisor', 'admin')),
+  created_at        timestamptz not null default now()
+);
+
+-- O papel NUNCA vem do cadastro. Um cliente pode escrever qualquer coisa em
+-- raw_user_meta_data; se lêssemos o papel de lá, qualquer pessoa viraria admin.
+create function public.handle_new_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.users (id, email, nome)
+  values (
+    new.id,
+    new.email,
+    coalesce(new.raw_user_meta_data ->> 'nome', '')
+  );
+  return new;
+end;
+$$;
+
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_auth_user();
+
+-- ---------------------------------------------------------------------------
+-- Membros de organização
+-- ---------------------------------------------------------------------------
+create table public.org_members (
+  org_id      uuid        not null references public.organizations (id) on delete cascade,
+  user_id     uuid        not null references public.users (id) on delete cascade,
+  papel       text        not null default 'owner' check (papel in ('owner', 'member')),
+  created_at  timestamptz not null default now(),
+  primary key (org_id, user_id)
+);
+
+create index org_members_user_idx on public.org_members (user_id);
+
+-- ---------------------------------------------------------------------------
+-- Funções de autorização
+--
+-- Todas são SECURITY DEFINER: elas leem as tabelas ignorando RLS. É isso que
+-- evita recursão infinita — uma política de org_members que chamasse uma
+-- função sujeita a RLS sobre org_members entraria em laço.
+-- `set search_path = ''` impede sequestro de resolução de nomes.
+-- ---------------------------------------------------------------------------
+create function public.platform_role()
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select u.papel_plataforma from public.users u where u.id = auth.uid();
+$$;
+
+create function public.is_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce(public.platform_role() = 'admin', false);
+$$;
+
+create function public.member_org_ids()
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select m.org_id from public.org_members m where m.user_id = auth.uid();
+$$;
+
+create function public.has_org_access(alvo uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select public.is_admin()
+      or exists (
+        select 1 from public.org_members m
+         where m.user_id = auth.uid() and m.org_id = alvo
+      );
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Políticas
+-- ---------------------------------------------------------------------------
+alter table public.users enable row level security;
+
+create policy users_le_proprio_ou_admin
+  on public.users for select
+  using (id = auth.uid() or public.is_admin());
+
+-- O usuário edita nome e e-mail, nunca o papel. A cláusula `with check`
+-- compara o papel resultante com o papel atual lido sem RLS.
+create policy users_atualiza_proprio_sem_papel
+  on public.users for update
+  using (id = auth.uid())
+  with check (id = auth.uid() and papel_plataforma = public.platform_role());
+
+alter table public.org_members enable row level security;
+
+create policy org_members_le_da_propria_org
+  on public.org_members for select
+  using (public.has_org_access(org_id));
+
+-- Nenhuma política de insert, update ou delete: vínculos são criados apenas
+-- por service_role, no aceite de convite.
+
+-- ---------------------------------------------------------------------------
+-- Substitui a política provisória de organizations
+-- ---------------------------------------------------------------------------
+drop policy organizations_sem_acesso_cliente on public.organizations;
+
+create policy organizations_le_das_proprias
+  on public.organizations for select
+  using (public.has_org_access(id));
+
+create policy organizations_atualiza_owner_ou_admin
+  on public.organizations for update
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.org_members m
+       where m.org_id = organizations.id
+         and m.user_id = auth.uid()
+         and m.papel = 'owner'
+    )
+  )
+  with check (true);
+```
+
+Aplicar: `npm run db:reset`
+
+- [ ] **Step 4: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/db/users.test.ts`
+Expected: PASS — 7 testes
+
+Se o teste "impede o usuário de alterar o próprio papel" falhar com o papel virando `admin`, a cláusula `with check` da política de update está errada — revise-a antes de seguir.
+
+- [ ] **Step 5: Rodar a guarda de RLS**
+
+Run: `npm run test -- tests/db/rls-enabled.test.ts`
+Expected: PASS — as duas novas tabelas têm RLS e políticas.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A
+git commit -m "feat(db): users espelhado de auth, org_members e funções de autorização com RLS"
+```
+
+---
+
+## Task 4: Perfis de advisor, consentimentos e log de auditoria
+
+**Files:**
+- Create: `supabase/migrations/0003_access_tables.sql`
+- Test: `tests/db/access-tables.test.ts`
+
+**Interfaces:**
+- Consumes: `public.users`, `public.organizations`, funções `public.is_admin()`, `public.has_org_access(uuid)`.
+- Produces:
+  - `public.advisor_profiles` — `user_id uuid` PK, `nome_publico text`, `tecnicas text[]`, `bio text`, `status text` (`ativo|inativo`), `prazo_padrao_dias int`.
+  - `public.consents` — `id uuid`, `user_id uuid`, `tipo text`, `versao_texto text`, `texto_hash text`, `granted_at timestamptz`, `revoked_at timestamptz`.
+  - `public.audit_log` — `id bigint`, `actor_user_id uuid`, `acao text`, `recurso_tipo text`, `recurso_id text`, `org_id uuid`, `at timestamptz`, `metadata jsonb`.
+
+- [ ] **Step 1: Escrever o teste que falha**
+
+Criar `tests/db/access-tables.test.ts`:
+
+```ts
+import { beforeEach, describe, expect, it } from 'vitest';
+import { asUser, createTestUser, resetDb, withServiceRole } from '../helpers/db';
+
+async function promoverAdmin(userId: string) {
+  await withServiceRole(async (c) => {
+    await c.query(
+      `update public.users set papel_plataforma = 'admin' where id = $1`,
+      [userId],
+    );
+  });
+}
+
+describe('advisor_profiles, consents e audit_log', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('permite ao advisor ler o próprio perfil e não o de outro', async () => {
+    const a = await createTestUser('advisor-a@exemplo.com');
+    const b = await createTestUser('advisor-b@exemplo.com');
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.advisor_profiles (user_id, nome_publico, tecnicas)
+         values ($1, 'Advisor A', array['radiestesia']),
+                ($2, 'Advisor B', array['constelacao'])`,
+        [a.id, b.id],
+      );
+    });
+
+    const vistos = await asUser(a.id, async (c) => {
+      const { rows } = await c.query<{ nome_publico: string }>(
+        `select nome_publico from public.advisor_profiles order by nome_publico`,
+      );
+      return rows.map((r) => r.nome_publico);
+    });
+
+    expect(vistos).toEqual(['Advisor A']);
+  });
+
+  it('permite ao usuário registrar e ler o próprio consentimento', async () => {
+    const ana = await createTestUser('ana-consent@exemplo.com');
+
+    await asUser(ana.id, async (c) => {
+      await c.query(
+        `insert into public.consents (user_id, tipo, versao_texto, texto_hash)
+         values ($1, 'termos_de_uso', 'v1', 'abc123')`,
+        [ana.id],
+      );
+      const { rows } = await c.query<{ tipo: string }>(
+        `select tipo from public.consents`,
+      );
+      expect(rows.map((r) => r.tipo)).toEqual(['termos_de_uso']);
+    });
+  });
+
+  it('impede registrar consentimento em nome de outra pessoa', async () => {
+    const ana = await createTestUser('ana-c2@exemplo.com');
+    const bruno = await createTestUser('bruno-c2@exemplo.com');
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `insert into public.consents (user_id, tipo, versao_texto, texto_hash)
+           values ($1, 'termos_de_uso', 'v1', 'abc123')`,
+          [bruno.id],
+        );
+      }),
+    ).rejects.toThrow(/row-level security/i);
+  });
+
+  it('não expõe o log de auditoria a usuário comum', async () => {
+    const ana = await createTestUser('ana-audit@exemplo.com');
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.audit_log (actor_user_id, acao, recurso_tipo, recurso_id)
+         values ($1, 'teste', 'nenhum', 'x')`,
+        [ana.id],
+      );
+    });
+
+    const total = await asUser(ana.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.audit_log`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(total).toBe(0);
+  });
+
+  it('expõe o log de auditoria ao admin', async () => {
+    const admin = await createTestUser('admin-audit@exemplo.com');
+    await promoverAdmin(admin.id);
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.audit_log (actor_user_id, acao, recurso_tipo, recurso_id)
+         values ($1, 'teste', 'nenhum', 'x')`,
+        [admin.id],
+      );
+    });
+
+    const total = await asUser(admin.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.audit_log`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('impede usuário comum de escrever no log de auditoria', async () => {
+    const ana = await createTestUser('ana-audit2@exemplo.com');
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `insert into public.audit_log (actor_user_id, acao, recurso_tipo, recurso_id)
+           values ($1, 'forjado', 'nenhum', 'x')`,
+          [ana.id],
+        );
+      }),
+    ).rejects.toThrow(/row-level security/i);
+  });
+});
+```
+
+- [ ] **Step 2: Rodar o teste e confirmar que falha**
+
+Run: `npm run test -- tests/db/access-tables.test.ts`
+Expected: FAIL — `relation "public.advisor_profiles" does not exist`
+
+- [ ] **Step 3: Escrever a migration**
+
+Criar `supabase/migrations/0003_access_tables.sql`:
+
+```sql
+-- ---------------------------------------------------------------------------
+-- Perfis de advisor
+-- O advisor não pertence a organização alguma. Este perfil descreve quem ele é;
+-- o acesso a casos vem de atribuições explícitas, criadas na Fatia Vertical 2.
+-- ---------------------------------------------------------------------------
+create table public.advisor_profiles (
+  user_id            uuid primary key references public.users (id) on delete cascade,
+  nome_publico       text        not null,
+  tecnicas           text[]      not null default '{}',
+  bio                text        not null default '',
+  status             text        not null default 'ativo'
+                                 check (status in ('ativo', 'inativo')),
+  prazo_padrao_dias  int         not null default 3 check (prazo_padrao_dias between 1 and 30),
+  created_at         timestamptz not null default now()
+);
+
+alter table public.advisor_profiles enable row level security;
+
+create policy advisor_profiles_le_proprio_ou_admin
+  on public.advisor_profiles for select
+  using (user_id = auth.uid() or public.is_admin());
+
+create policy advisor_profiles_atualiza_proprio
+  on public.advisor_profiles for update
+  using (user_id = auth.uid())
+  with check (user_id = auth.uid());
+
+-- ---------------------------------------------------------------------------
+-- Consentimentos
+-- Nunca são apagados. Revogação preenche revoked_at.
+-- ---------------------------------------------------------------------------
+create table public.consents (
+  id            uuid primary key default gen_random_uuid(),
+  user_id       uuid        not null references public.users (id) on delete cascade,
+  tipo          text        not null,
+  versao_texto  text        not null,
+  texto_hash    text        not null,
+  granted_at    timestamptz not null default now(),
+  revoked_at    timestamptz
+);
+
+create index consents_user_idx on public.consents (user_id, tipo);
+
+alter table public.consents enable row level security;
+
+create policy consents_le_proprio_ou_admin
+  on public.consents for select
+  using (user_id = auth.uid() or public.is_admin());
+
+create policy consents_registra_proprio
+  on public.consents for insert
+  with check (user_id = auth.uid());
+
+-- ---------------------------------------------------------------------------
+-- Log de auditoria
+-- Append-only. Escrito exclusivamente por service_role. Guarda quem, o quê,
+-- quando e sobre qual recurso — nunca o conteúdo confidencial.
+-- ---------------------------------------------------------------------------
+create table public.audit_log (
+  id             bigint generated always as identity primary key,
+  actor_user_id  uuid references public.users (id) on delete set null,
+  acao           text        not null,
+  recurso_tipo   text        not null,
+  recurso_id     text        not null,
+  org_id         uuid references public.organizations (id) on delete set null,
+  at             timestamptz not null default now(),
+  metadata       jsonb       not null default '{}'::jsonb
+);
+
+create index audit_log_org_idx on public.audit_log (org_id, at desc);
+create index audit_log_actor_idx on public.audit_log (actor_user_id, at desc);
+
+alter table public.audit_log enable row level security;
+
+create policy audit_log_le_admin
+  on public.audit_log for select
+  using (public.is_admin());
+
+-- Sem política de insert: apenas service_role escreve.
+```
+
+Aplicar: `npm run db:reset`
+
+- [ ] **Step 4: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/db/access-tables.test.ts`
+Expected: PASS — 6 testes
+
+- [ ] **Step 5: Rodar a suíte inteira**
+
+Run: `npm run test`
+Expected: PASS — todos os arquivos, incluindo a guarda de RLS com as três novas tabelas.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A
+git commit -m "feat(db): advisor_profiles, consents e audit_log com políticas de acesso"
+```
+
+---
+
+## Task 5: Matriz genérica de isolamento entre organizações
+
+**Files:**
+- Test: `tests/db/isolation.test.ts`
+
+**Interfaces:**
+- Consumes: todas as tabelas criadas até aqui, `tests/helpers/db.ts`.
+- Produces: nenhum artefato de produção. Produz a **rede de segurança** que toda tabela futura herda automaticamente.
+
+Este teste é o critério de aceite "usuário da Org A não lê nenhuma linha da Org B — teste percorre todas as tabelas". Ele descobre as tabelas por introspecção: qualquer tabela nova com coluna `org_id` passa a ser verificada sem que ninguém precise lembrar de adicioná-la.
+
+- [ ] **Step 1: Escrever o teste**
+
+Criar `tests/db/isolation.test.ts`:
+
+```ts
+import { beforeAll, describe, expect, it } from 'vitest';
+import { Client } from 'pg';
+import { asUser, createTestUser, resetDb, withServiceRole } from '../helpers/db';
+
+type Cenario = {
+  anaId: string;
+  brunoId: string;
+  orgAId: string;
+  orgBId: string;
+};
+
+let cenario: Cenario;
+
+/** Tabelas do schema public que carregam org_id. */
+async function tabelasComOrgId(c: Client): Promise<string[]> {
+  const { rows } = await c.query<{ table_name: string }>(
+    `select c.table_name
+       from information_schema.columns c
+       join pg_tables t
+         on t.schemaname = c.table_schema and t.tablename = c.table_name
+      where c.table_schema = 'public'
+        and c.column_name = 'org_id'
+      order by c.table_name`,
+  );
+  return rows.map((r) => r.table_name);
+}
+
+beforeAll(async () => {
+  await resetDb();
+
+  const ana = await createTestUser('ana-iso@exemplo.com', { nome: 'Ana' });
+  const bruno = await createTestUser('bruno-iso@exemplo.com', { nome: 'Bruno' });
+
+  const { orgAId, orgBId } = await withServiceRole(async (c) => {
+    const a = await c.query<{ id: string }>(
+      `insert into public.organizations (nome, slug) values ('Org A', 'org-a-iso') returning id`,
+    );
+    const b = await c.query<{ id: string }>(
+      `insert into public.organizations (nome, slug) values ('Org B', 'org-b-iso') returning id`,
+    );
+    const orgA = a.rows[0]!.id;
+    const orgB = b.rows[0]!.id;
+
+    await c.query(
+      `insert into public.org_members (org_id, user_id, papel)
+       values ($1, $2, 'owner'), ($3, $4, 'owner')`,
+      [orgA, ana.id, orgB, bruno.id],
+    );
+
+    // Uma linha de auditoria em cada organização, para haver o que vazar.
+    await c.query(
+      `insert into public.audit_log (actor_user_id, acao, recurso_tipo, recurso_id, org_id)
+       values ($1, 'criou_org', 'organization', $2::text, $2),
+              ($3, 'criou_org', 'organization', $4::text, $4)`,
+      [ana.id, orgA, bruno.id, orgB],
+    );
+
+    return { orgAId: orgA, orgBId: orgB };
+  });
+
+  cenario = { anaId: ana.id, brunoId: bruno.id, orgAId, orgBId };
+});
+
+describe('isolamento entre organizações', () => {
+  it('encontra ao menos uma tabela com org_id para verificar', async () => {
+    const tabelas = await withServiceRole(tabelasComOrgId);
+    expect(tabelas.length).toBeGreaterThan(0);
+  });
+
+  it('nenhuma tabela com org_id devolve linhas da organização alheia', async () => {
+    const tabelas = await withServiceRole(tabelasComOrgId);
+
+    const vazamentos: string[] = [];
+    for (const tabela of tabelas) {
+      const n = await asUser(cenario.anaId, async (c) => {
+        const { rows } = await c.query<{ n: string }>(
+          `select count(*)::text as n from public."${tabela}" where org_id = $1`,
+          [cenario.orgBId],
+        );
+        return Number(rows[0]!.n);
+      });
+      if (n > 0) vazamentos.push(`${tabela}: ${n} linha(s)`);
+    }
+
+    expect(vazamentos).toEqual([]);
+  });
+
+  it('a organização alheia não aparece em organizations', async () => {
+    const ids = await asUser(cenario.anaId, async (c) => {
+      const { rows } = await c.query<{ id: string }>(`select id from public.organizations`);
+      return rows.map((r) => r.id);
+    });
+
+    expect(ids).toEqual([cenario.orgAId]);
+  });
+
+  it('nenhuma tabela com org_id aceita escrita para a organização alheia', async () => {
+    // org_members é o único caminho de escrita relevante nesta fase;
+    // as demais tabelas com org_id não têm política de insert.
+    await expect(
+      asUser(cenario.anaId, async (c) => {
+        await c.query(
+          `insert into public.org_members (org_id, user_id, papel)
+           values ($1, $2, 'member')`,
+          [cenario.orgBId, cenario.anaId],
+        );
+      }),
+    ).rejects.toThrow(/row-level security/i);
+  });
+
+  it('um usuário sem organização não enxerga nada', async () => {
+    const solitario = await createTestUser('solitario@exemplo.com');
+
+    const total = await asUser(solitario.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.organizations`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(total).toBe(0);
+  });
+});
+```
+
+- [ ] **Step 2: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/db/isolation.test.ts`
+Expected: PASS — 5 testes
+
+Se algum falhar, **não relaxe o teste** — o problema está na política RLS. Este é o teste que impede o pior defeito possível do produto.
+
+- [ ] **Step 3: Confirmar que o teste realmente detecta um vazamento**
+
+Isto verifica que o teste não passa por vacuidade. Alterar temporariamente a política de `organizations` em `supabase/migrations/0002_users_and_members.sql`, trocando:
+
+```sql
+using (public.has_org_access(id));
+```
+
+por:
+
+```sql
+using (true);
+```
+
+Rodar `npm run db:reset && npm run test -- tests/db/isolation.test.ts`
+Expected: FAIL — o teste "a organização alheia não aparece em organizations" acusa duas organizações.
+
+**Reverter a alteração** e rodar `npm run db:reset && npm run test -- tests/db/isolation.test.ts` novamente.
+Expected: PASS
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add -A
+git commit -m "test(db): matriz genérica de isolamento entre organizações"
+```
+
+---
+
+## Task 6: Autenticação na aplicação
+
+**Files:**
+- Create: `src/db/client.ts`, `src/db/admin.ts`
+- Create: `src/auth/context.ts`, `src/auth/actions.ts`
+- Create: `src/middleware.ts`
+- Create: `src/app/login/page.tsx`, `src/app/(app)/layout.tsx`, `src/app/(app)/inicio/page.tsx`
+- Modify: `src/app/page.tsx` (redireciona para `/login` ou `/inicio`)
+
+**Interfaces:**
+- Consumes: `env` de `src/lib/env.ts`; tabelas `public.users`, `public.org_members`.
+- Produces:
+  - `src/db/client.ts` — `createServerClient(): Promise<SupabaseClient>` (respeita RLS, lê a sessão dos cookies).
+  - `src/db/admin.ts` — `createAdminClient(): SupabaseClient` (service_role, ignora RLS).
+  - `src/auth/context.ts` — `type AuthContext = { userId: string; email: string; nome: string; role: 'owner' | 'advisor' | 'admin'; orgIds: string[] }` e `getAuthContext(): Promise<AuthContext | null>` e `requireAuth(): Promise<AuthContext>`.
+  - `src/auth/actions.ts` — server actions `entrar(anterior: { erro: string } | null, formData: FormData): Promise<{ erro: string }>` (assinatura de `useActionState`; em caso de sucesso chama `redirect`, que interrompe a execução) e `sair(): Promise<void>`.
+
+- [ ] **Step 1: Criar o cliente que respeita RLS**
+
+Criar `src/db/client.ts`:
+
+```ts
+import { createServerClient as createSSRClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
+import { env } from '@/lib/env';
+
+/**
+ * Cliente Supabase autenticado com a sessão do usuário.
+ * Todas as consultas passam por RLS. Este é o caminho padrão.
+ */
+export async function createServerClient() {
+  const cookieStore = await cookies();
+
+  return createSSRClient(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    {
+      cookies: {
+        getAll: () => cookieStore.getAll(),
+        setAll: (cookiesToSet) => {
+          try {
+            for (const { name, value, options } of cookiesToSet) {
+              cookieStore.set(name, value, options);
+            }
+          } catch {
+            // Chamado de um Server Component: o middleware já renova a sessão.
+          }
+        },
+      },
+    },
+  );
+}
+```
+
+- [ ] **Step 2: Criar o cliente `service_role` — único no projeto**
+
+Criar `src/db/admin.ts`:
+
+```ts
+import { createClient } from '@supabase/supabase-js';
+import { env } from '@/lib/env';
+
+/**
+ * ⚠️ Cliente com service_role. IGNORA row level security.
+ *
+ * Este é o ÚNICO arquivo autorizado a instanciá-lo. A allowlist de módulos que
+ * podem importá-lo está em tests/security/admin-import.test.ts.
+ *
+ * Toda consulta feita por aqui DEVE filtrar org_id explicitamente.
+ */
+export function createAdminClient() {
+  return createClient(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { autoRefreshToken: false, persistSession: false } },
+  );
+}
+```
+
+- [ ] **Step 3: Criar o contexto de autorização**
+
+Criar `src/auth/context.ts`:
+
+```ts
+import { redirect } from 'next/navigation';
+import { createServerClient } from '@/db/client';
+
+export type PapelPlataforma = 'owner' | 'advisor' | 'admin';
+
+export type AuthContext = {
+  userId: string;
+  email: string;
+  nome: string;
+  role: PapelPlataforma;
+  orgIds: string[];
+};
+
+/**
+ * Resolve quem é o usuário desta requisição.
+ * O papel vem SEMPRE do banco, nunca de cookie, header ou corpo da requisição.
+ */
+export async function getAuthContext(): Promise<AuthContext | null> {
+  const supabase = await createServerClient();
+
+  const { data: sessao } = await supabase.auth.getUser();
+  const authUser = sessao.user;
+  if (!authUser) return null;
+
+  const { data: perfil } = await supabase
+    .from('users')
+    .select('id, email, nome, papel_plataforma')
+    .eq('id', authUser.id)
+    .single();
+
+  if (!perfil) return null;
+
+  const { data: vinculos } = await supabase.from('org_members').select('org_id');
+
+  return {
+    userId: perfil.id,
+    email: perfil.email,
+    nome: perfil.nome,
+    role: perfil.papel_plataforma as PapelPlataforma,
+    orgIds: (vinculos ?? []).map((v) => v.org_id),
+  };
+}
+
+export async function requireAuth(): Promise<AuthContext> {
+  const ctx = await getAuthContext();
+  if (!ctx) redirect('/login');
+  return ctx;
+}
+```
+
+- [ ] **Step 4: Criar as server actions de login e logout**
+
+Criar `src/auth/actions.ts`:
+
+```ts
+'use server';
+
+import { redirect } from 'next/navigation';
+import { z } from 'zod';
+import { createServerClient } from '@/db/client';
+
+const loginSchema = z.object({
+  email: z.string().email('Informe um e-mail válido.'),
+  senha: z.string().min(8, 'A senha precisa de ao menos 8 caracteres.'),
+});
+
+export async function entrar(
+  _anterior: { erro: string } | null,
+  formData: FormData,
+): Promise<{ erro: string }> {
+  const parsed = loginSchema.safeParse({
+    email: formData.get('email'),
+    senha: formData.get('senha'),
+  });
+
+  if (!parsed.success) {
+    return { erro: parsed.error.issues[0]?.message ?? 'Dados inválidos.' };
+  }
+
+  const supabase = await createServerClient();
+  const { error } = await supabase.auth.signInWithPassword({
+    email: parsed.data.email,
+    password: parsed.data.senha,
+  });
+
+  // Mensagem genérica de propósito: não revelamos se o e-mail existe.
+  if (error) return { erro: 'E-mail ou senha incorretos.' };
+
+  redirect('/inicio');
+}
+
+export async function sair(): Promise<void> {
+  const supabase = await createServerClient();
+  await supabase.auth.signOut();
+  redirect('/login');
+}
+```
+
+- [ ] **Step 5: Criar o middleware de sessão**
+
+Criar `src/middleware.ts`:
+
+```ts
+import { createServerClient } from '@supabase/ssr';
+import { NextResponse, type NextRequest } from 'next/server';
+
+const ROTAS_PUBLICAS = ['/login', '/convite'];
+
+export async function middleware(request: NextRequest) {
+  let response = NextResponse.next({ request });
+
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll: () => request.cookies.getAll(),
+        setAll: (cookiesToSet) => {
+          for (const { name, value } of cookiesToSet) {
+            request.cookies.set(name, value);
+          }
+          response = NextResponse.next({ request });
+          for (const { name, value, options } of cookiesToSet) {
+            response.cookies.set(name, value, options);
+          }
+        },
+      },
+    },
+  );
+
+  const { data } = await supabase.auth.getUser();
+  const caminho = request.nextUrl.pathname;
+  const publica = ROTAS_PUBLICAS.some((p) => caminho.startsWith(p));
+
+  if (!data.user && !publica) {
+    const url = request.nextUrl.clone();
+    url.pathname = '/login';
+    return NextResponse.redirect(url);
+  }
+
+  return response;
+}
+
+export const config = {
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|webp)$).*)'],
+};
+```
+
+- [ ] **Step 6: Criar a página de login**
+
+Criar `src/app/login/page.tsx`:
+
+```tsx
+'use client';
+
+import { useActionState } from 'react';
+import { entrar } from '@/auth/actions';
+
+export default function LoginPage() {
+  const [estado, acao, pendente] = useActionState(entrar, { erro: '' });
+
+  return (
+    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-8 px-6">
+      <div>
+        <h1 className="text-2xl font-medium tracking-tight">Sintera</h1>
+        <p className="mt-2 text-sm text-neutral-600">Entre para continuar.</p>
+      </div>
+
+      <form action={acao} className="flex flex-col gap-4">
+        <label className="flex flex-col gap-1.5 text-sm">
+          E-mail
+          <input
+            name="email"
+            type="email"
+            required
+            autoComplete="email"
+            className="rounded-md border border-neutral-300 px-3 py-2"
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-sm">
+          Senha
+          <input
+            name="senha"
+            type="password"
+            required
+            autoComplete="current-password"
+            className="rounded-md border border-neutral-300 px-3 py-2"
+          />
+        </label>
+
+        {estado.erro ? (
+          <p role="alert" className="text-sm text-red-700">
+            {estado.erro}
+          </p>
+        ) : null}
+
+        <button
+          type="submit"
+          disabled={pendente}
+          className="rounded-md bg-neutral-900 px-4 py-2 text-white disabled:opacity-60"
+        >
+          {pendente ? 'Entrando…' : 'Entrar'}
+        </button>
+      </form>
+    </main>
+  );
+}
+```
+
+- [ ] **Step 7: Criar a área autenticada**
+
+Criar `src/app/(app)/layout.tsx`:
+
+```tsx
+import { requireAuth } from '@/auth/context';
+import { sair } from '@/auth/actions';
+
+export default async function AppLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const ctx = await requireAuth();
+
+  return (
+    <div className="min-h-screen">
+      <header className="flex items-center justify-between border-b border-neutral-200 px-6 py-3">
+        <span className="font-medium">Sintera</span>
+        <div className="flex items-center gap-4 text-sm text-neutral-600">
+          <span>{ctx.nome || ctx.email}</span>
+          <form action={sair}>
+            <button type="submit" className="underline">
+              Sair
+            </button>
+          </form>
+        </div>
+      </header>
+      <main className="px-6 py-8">{children}</main>
+    </div>
+  );
+}
+```
+
+Criar `src/app/(app)/inicio/page.tsx`:
+
+```tsx
+import { requireAuth } from '@/auth/context';
+
+export default async function InicioPage() {
+  const ctx = await requireAuth();
+
+  return (
+    <div className="flex flex-col gap-2">
+      <h1 className="text-xl font-medium">Olá, {ctx.nome || ctx.email}.</h1>
+      <p className="text-sm text-neutral-600">
+        Papel: {ctx.role} · Organizações vinculadas: {ctx.orgIds.length}
+      </p>
+    </div>
+  );
+}
+```
+
+Substituir `src/app/page.tsx` por:
+
+```tsx
+import { redirect } from 'next/navigation';
+import { getAuthContext } from '@/auth/context';
+
+export default async function RootPage() {
+  const ctx = await getAuthContext();
+  redirect(ctx ? '/inicio' : '/login');
+}
+```
+
+- [ ] **Step 8: Verificar manualmente**
+
+```bash
+npm run test:env && cp .env.test .env.local
+npm run dev
+```
+
+Abrir `http://localhost:3000`.
+Expected: redireciona para `/login`.
+
+Criar um usuário de teste:
+
+```bash
+npx supabase db reset
+node --env-file=.env.local -e "
+import('@supabase/supabase-js').then(async ({ createClient }) => {
+  const s = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const { data, error } = await s.auth.admin.createUser({
+    email: 'teste@exemplo.com', password: 'senha-de-teste-123',
+    email_confirm: true, user_metadata: { nome: 'Teste' },
+  });
+  console.log(error ?? data.user.id);
+});
+"
+```
+
+Entrar com `teste@exemplo.com` / `senha-de-teste-123`.
+Expected: chega em `/inicio` mostrando o nome, papel `owner` e 0 organizações. O botão Sair volta ao login. Acessar `/inicio` deslogado redireciona para `/login`.
+
+- [ ] **Step 9: Rodar lint, typecheck, testes e build**
+
+Run: `npm run lint && npm run typecheck && npm run test && npm run build`
+Expected: os quatro passam.
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add -A
+git commit -m "feat(auth): login, logout, contexto de autorização e proteção de rotas"
+```
+
+---
+
+## Task 7: Convites — admin cria organização e convida o empresário
+
+**Files:**
+- Create: `supabase/migrations/0004_invitations.sql`
+- Create: `src/lib/mailer.ts`
+- Create: `src/modules/admin/organizations.ts`
+- Create: `src/modules/auth/invitations.ts`
+- Create: `src/app/convite/[token]/page.tsx`
+- Test: `tests/db/invitations.test.ts`
+
+**Interfaces:**
+- Consumes: `createAdminClient()` de `src/db/admin.ts`; `AuthContext` de `src/auth/context.ts`; tabelas `organizations`, `users`, `org_members`, `audit_log`.
+- Produces:
+  - Tabela `public.invitations` — `id uuid`, `org_id uuid` (nulo para advisor), `email text`, `papel_destino text` (`owner|advisor`), `token_hash text`, `expira_em timestamptz`, `aceito_em timestamptz`, `criado_por uuid`, `created_at timestamptz`.
+  - `src/lib/mailer.ts` — `enviarEmail(input: { para: string; assunto: string; html: string }): Promise<void>`.
+  - `src/modules/admin/organizations.ts` — `criarOrganizacao(ctx: AuthContext, input: { nome: string; slug: string }): Promise<{ id: string }>`.
+  - `src/modules/auth/invitations.ts` — `criarConvite(ctx: AuthContext, input: { email: string; papelDestino: 'owner' | 'advisor'; orgId?: string }): Promise<{ url: string }>` e `aceitarConvite(input: { token: string; nome: string; senha: string }): Promise<{ userId: string }>`.
+
+- [ ] **Step 1: Escrever a migration**
+
+Criar `supabase/migrations/0004_invitations.sql`:
+
+```sql
+create table public.invitations (
+  id             uuid primary key default gen_random_uuid(),
+  org_id         uuid references public.organizations (id) on delete cascade,
+  email          text        not null,
+  papel_destino  text        not null check (papel_destino in ('owner', 'advisor')),
+  token_hash     text        not null unique,
+  expira_em      timestamptz not null,
+  aceito_em      timestamptz,
+  criado_por     uuid        not null references public.users (id),
+  created_at     timestamptz not null default now(),
+
+  -- Convite de empresário exige organização; convite de advisor não tem.
+  constraint invitations_org_coerente check (
+    (papel_destino = 'owner'   and org_id is not null) or
+    (papel_destino = 'advisor' and org_id is null)
+  )
+);
+
+create index invitations_email_idx on public.invitations (email);
+
+alter table public.invitations enable row level security;
+
+-- Nenhum acesso por cliente autenticado. Convites são criados e consumidos
+-- exclusivamente por service_role: quem aceita um convite ainda não tem sessão,
+-- e quem tem sessão não precisa vê-los. O admin usa o painel, que é server-side.
+create policy invitations_le_admin
+  on public.invitations for select
+  using (public.is_admin());
+```
+
+Aplicar: `npm run db:reset`
+
+- [ ] **Step 2: Escrever o teste que falha**
+
+Criar `tests/db/invitations.test.ts`:
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestUser, resetDb, withServiceRole } from '../helpers/db';
+import type { AuthContext } from '@/auth/context';
+
+vi.mock('@/lib/mailer', () => ({
+  enviarEmail: vi.fn(async () => undefined),
+}));
+
+const { criarOrganizacao } = await import('@/modules/admin/organizations');
+const { criarConvite, aceitarConvite } = await import('@/modules/auth/invitations');
+
+function ctxAdmin(userId: string): AuthContext {
+  return {
+    userId,
+    email: 'admin@exemplo.com',
+    nome: 'Admin',
+    role: 'admin',
+    orgIds: [],
+  };
+}
+
+function ctxCliente(userId: string): AuthContext {
+  return { userId, email: 'ana@exemplo.com', nome: 'Ana', role: 'owner', orgIds: [] };
+}
+
+async function promoverAdmin(userId: string) {
+  await withServiceRole(async (c) => {
+    await c.query(`update public.users set papel_plataforma = 'admin' where id = $1`, [
+      userId,
+    ]);
+  });
+}
+
+describe('convites', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('admin cria organização e convida o empresário; o aceite cria o vínculo', async () => {
+    const admin = await createTestUser('admin-inv@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+
+    const org = await criarOrganizacao(ctxAdmin(admin.id), {
+      nome: 'Padaria do Bairro',
+      slug: 'padaria-do-bairro',
+    });
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'dona@padaria.com',
+      papelDestino: 'owner',
+      orgId: org.id,
+    });
+
+    const token = url.split('/').pop()!;
+    expect(token.length).toBeGreaterThan(20);
+
+    const { userId } = await aceitarConvite({
+      token,
+      nome: 'Dona Maria',
+      senha: 'senha-de-teste-123',
+    });
+
+    const estado = await withServiceRole(async (c) => {
+      const u = await c.query<{ nome: string; papel_plataforma: string }>(
+        `select nome, papel_plataforma from public.users where id = $1`,
+        [userId],
+      );
+      const m = await c.query<{ org_id: string; papel: string }>(
+        `select org_id, papel from public.org_members where user_id = $1`,
+        [userId],
+      );
+      const i = await c.query<{ aceito_em: string | null }>(
+        `select aceito_em from public.invitations where email = 'dona@padaria.com'`,
+      );
+      return { user: u.rows[0], membro: m.rows[0], convite: i.rows[0] };
+    });
+
+    expect(estado.user).toMatchObject({ nome: 'Dona Maria', papel_plataforma: 'owner' });
+    expect(estado.membro).toMatchObject({ org_id: org.id, papel: 'owner' });
+    expect(estado.convite?.aceito_em).not.toBeNull();
+  });
+
+  it('atribui o papel advisor a partir do convite, não do cadastro', async () => {
+    const admin = await createTestUser('admin-inv2@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'radiestesista@exemplo.com',
+      papelDestino: 'advisor',
+    });
+
+    const { userId } = await aceitarConvite({
+      token: url.split('/').pop()!,
+      nome: 'Advisor Um',
+      senha: 'senha-de-teste-123',
+    });
+
+    const papel = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ papel_plataforma: string }>(
+        `select papel_plataforma from public.users where id = $1`,
+        [userId],
+      );
+      return rows[0]!.papel_plataforma;
+    });
+
+    expect(papel).toBe('advisor');
+  });
+
+  it('recusa criação de organização por quem não é admin', async () => {
+    const ana = await createTestUser('ana-inv@exemplo.com', { nome: 'Ana' });
+
+    await expect(
+      criarOrganizacao(ctxCliente(ana.id), { nome: 'Empresa X', slug: 'empresa-x' }),
+    ).rejects.toThrow(/permissão/i);
+  });
+
+  it('recusa criação de convite por quem não é admin', async () => {
+    const ana = await createTestUser('ana-inv2@exemplo.com', { nome: 'Ana' });
+
+    await expect(
+      criarConvite(ctxCliente(ana.id), {
+        email: 'alguem@exemplo.com',
+        papelDestino: 'advisor',
+      }),
+    ).rejects.toThrow(/permissão/i);
+  });
+
+  it('recusa um token inválido', async () => {
+    await expect(
+      aceitarConvite({ token: 'token-inventado', nome: 'X', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('recusa um convite já aceito', async () => {
+    const admin = await createTestUser('admin-inv3@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'unico@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await aceitarConvite({ token, nome: 'Primeiro', senha: 'senha-de-teste-123' });
+
+    await expect(
+      aceitarConvite({ token, nome: 'Segundo', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('recusa um convite expirado', async () => {
+    const admin = await createTestUser('admin-inv4@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'atrasado@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await withServiceRole(async (c) => {
+      await c.query(`update public.invitations set expira_em = now() - interval '1 day'`);
+    });
+
+    await expect(
+      aceitarConvite({ token, nome: 'Atrasado', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('registra as ações no log de auditoria', async () => {
+    const admin = await createTestUser('admin-inv5@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const org = await criarOrganizacao(ctxAdmin(admin.id), {
+      nome: 'Empresa Y',
+      slug: 'empresa-y',
+    });
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'y@exemplo.com',
+      papelDestino: 'owner',
+      orgId: org.id,
+    });
+    await aceitarConvite({
+      token: url.split('/').pop()!,
+      nome: 'Y',
+      senha: 'senha-de-teste-123',
+    });
+
+    const acoes = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ acao: string }>(
+        `select acao from public.audit_log order by id`,
+      );
+      return rows.map((r) => r.acao);
+    });
+
+    expect(acoes).toEqual([
+      'organizacao_criada',
+      'convite_criado',
+      'convite_aceito',
+    ]);
+  });
+});
+```
+
+- [ ] **Step 3: Rodar o teste e confirmar que falha**
+
+Run: `npm run test -- tests/db/invitations.test.ts`
+Expected: FAIL — `Failed to resolve import "@/modules/admin/organizations"`
+
+- [ ] **Step 4: Implementar o mailer**
+
+Criar `src/lib/mailer.ts`:
+
+```ts
+import { Resend } from 'resend';
+import { env } from '@/lib/env';
+
+export type EmailInput = {
+  para: string;
+  assunto: string;
+  html: string;
+};
+
+export async function enviarEmail(input: EmailInput): Promise<void> {
+  if (env.EMAIL_DRIVER === 'console') {
+    // Em desenvolvimento o e-mail vai para o terminal. Nunca em produção.
+    console.info(`[email] para=${input.para} assunto=${input.assunto}\n${input.html}`);
+    return;
+  }
+
+  const resend = new Resend(env.RESEND_API_KEY);
+  const { error } = await resend.emails.send({
+    from: env.EMAIL_FROM,
+    to: input.para,
+    subject: input.assunto,
+    html: input.html,
+  });
+
+  if (error) throw new Error(`Falha ao enviar e-mail: ${error.message}`);
+}
+```
+
+- [ ] **Step 5: Implementar a criação de organização**
+
+Criar `src/modules/admin/organizations.ts`:
+
+```ts
+import { z } from 'zod';
+import { createAdminClient } from '@/db/admin';
+import type { AuthContext } from '@/auth/context';
+
+const schema = z.object({
+  nome: z.string().trim().min(2, 'Nome muito curto.'),
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9-]+$/, 'Use apenas letras minúsculas, números e hífens.'),
+});
+
+export async function criarOrganizacao(
+  ctx: AuthContext,
+  input: { nome: string; slug: string },
+): Promise<{ id: string }> {
+  if (ctx.role !== 'admin') {
+    throw new Error('Sem permissão para criar organizações.');
+  }
+
+  const dados = schema.parse(input);
+  const db = createAdminClient();
+
+  const { data, error } = await db
+    .from('organizations')
+    .insert({ nome: dados.nome, slug: dados.slug })
+    .select('id')
+    .single();
+
+  if (error) throw new Error(`Não foi possível criar a organização: ${error.message}`);
+
+  await db.from('audit_log').insert({
+    actor_user_id: ctx.userId,
+    acao: 'organizacao_criada',
+    recurso_tipo: 'organization',
+    recurso_id: data.id,
+    org_id: data.id,
+    metadata: { slug: dados.slug },
+  });
+
+  return { id: data.id };
+}
+```
+
+- [ ] **Step 6: Implementar os convites**
+
+Criar `src/modules/auth/invitations.ts`:
+
+```ts
+import { createHash, randomBytes } from 'node:crypto';
+import { z } from 'zod';
+import { createAdminClient } from '@/db/admin';
+import { enviarEmail } from '@/lib/mailer';
+import { env } from '@/lib/env';
+import type { AuthContext } from '@/auth/context';
+
+const VALIDADE_DIAS = 7;
+
+const criarSchema = z
+  .object({
+    email: z.string().trim().toLowerCase().email('Informe um e-mail válido.'),
+    papelDestino: z.enum(['owner', 'advisor']),
+    orgId: z.string().uuid().optional(),
+  })
+  .refine((v) => (v.papelDestino === 'owner' ? Boolean(v.orgId) : !v.orgId), {
+    message: 'Convite de empresário exige organização; convite de advisor não usa.',
+    path: ['orgId'],
+  });
+
+const aceitarSchema = z.object({
+  token: z.string().min(20),
+  nome: z.string().trim().min(2, 'Informe seu nome.'),
+  senha: z.string().min(8, 'A senha precisa de ao menos 8 caracteres.'),
+});
+
+/** O token vai por e-mail; no banco guardamos só o hash. */
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+export async function criarConvite(
+  ctx: AuthContext,
+  input: { email: string; papelDestino: 'owner' | 'advisor'; orgId?: string },
+): Promise<{ url: string }> {
+  if (ctx.role !== 'admin') {
+    throw new Error('Sem permissão para criar convites.');
+  }
+
+  const dados = criarSchema.parse(input);
+  const db = createAdminClient();
+
+  const token = randomBytes(32).toString('base64url');
+  const expiraEm = new Date(Date.now() + VALIDADE_DIAS * 24 * 60 * 60 * 1000);
+
+  const { data, error } = await db
+    .from('invitations')
+    .insert({
+      org_id: dados.orgId ?? null,
+      email: dados.email,
+      papel_destino: dados.papelDestino,
+      token_hash: hashToken(token),
+      expira_em: expiraEm.toISOString(),
+      criado_por: ctx.userId,
+    })
+    .select('id')
+    .single();
+
+  if (error) throw new Error(`Não foi possível criar o convite: ${error.message}`);
+
+  const url = `${env.APP_URL}/convite/${token}`;
+
+  await enviarEmail({
+    para: dados.email,
+    assunto: 'Seu acesso à Sintera',
+    html: `
+      <p>Olá,</p>
+      <p>Você foi convidada(o) para a Sintera. Clique no link abaixo para criar sua senha e entrar:</p>
+      <p><a href="${url}">${url}</a></p>
+      <p>O link vale por ${VALIDADE_DIAS} dias.</p>
+    `,
+  });
+
+  await db.from('audit_log').insert({
+    actor_user_id: ctx.userId,
+    acao: 'convite_criado',
+    recurso_tipo: 'invitation',
+    recurso_id: data.id,
+    org_id: dados.orgId ?? null,
+    metadata: { papel_destino: dados.papelDestino },
+  });
+
+  return { url };
+}
+
+export async function aceitarConvite(input: {
+  token: string;
+  nome: string;
+  senha: string;
+}): Promise<{ userId: string }> {
+  const dados = aceitarSchema.parse(input);
+  const db = createAdminClient();
+
+  const { data: convite } = await db
+    .from('invitations')
+    .select('id, org_id, email, papel_destino, expira_em, aceito_em')
+    .eq('token_hash', hashToken(dados.token))
+    .maybeSingle();
+
+  // Mensagem única para token inexistente, expirado ou já usado:
+  // não damos pistas sobre convites de terceiros.
+  const invalido =
+    !convite ||
+    convite.aceito_em !== null ||
+    new Date(convite.expira_em).getTime() < Date.now();
+
+  if (invalido) throw new Error('Convite inválido ou expirado.');
+
+  const { data: criado, error: erroAuth } = await db.auth.admin.createUser({
+    email: convite.email,
+    password: dados.senha,
+    email_confirm: true,
+    user_metadata: { nome: dados.nome },
+  });
+
+  if (erroAuth || !criado.user) {
+    throw new Error(`Não foi possível criar o acesso: ${erroAuth?.message ?? 'erro desconhecido'}`);
+  }
+
+  const userId = criado.user.id;
+
+  // O papel vem do convite — nunca do formulário de cadastro.
+  if (convite.papel_destino === 'advisor') {
+    await db.from('users').update({ papel_plataforma: 'advisor' }).eq('id', userId);
+    await db.from('advisor_profiles').insert({
+      user_id: userId,
+      nome_publico: dados.nome,
+    });
+  }
+
+  if (convite.org_id) {
+    await db
+      .from('org_members')
+      .insert({ org_id: convite.org_id, user_id: userId, papel: 'owner' });
+  }
+
+  await db
+    .from('invitations')
+    .update({ aceito_em: new Date().toISOString() })
+    .eq('id', convite.id);
+
+  await db.from('audit_log').insert({
+    actor_user_id: userId,
+    acao: 'convite_aceito',
+    recurso_tipo: 'invitation',
+    recurso_id: convite.id,
+    org_id: convite.org_id,
+    metadata: { papel_destino: convite.papel_destino },
+  });
+
+  return { userId };
+}
+```
+
+- [ ] **Step 7: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/db/invitations.test.ts`
+Expected: PASS — 8 testes
+
+- [ ] **Step 8: Criar a página de aceite do convite**
+
+Criar `src/app/convite/[token]/page.tsx`:
+
+```tsx
+import { redirect } from 'next/navigation';
+import { aceitarConvite } from '@/modules/auth/invitations';
+
+export default async function ConvitePage({
+  params,
+}: {
+  params: Promise<{ token: string }>;
+}) {
+  const { token } = await params;
+
+  async function aceitar(formData: FormData) {
+    'use server';
+    await aceitarConvite({
+      token,
+      nome: String(formData.get('nome') ?? ''),
+      senha: String(formData.get('senha') ?? ''),
+    });
+    redirect('/login');
+  }
+
+  return (
+    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-8 px-6">
+      <div>
+        <h1 className="text-2xl font-medium tracking-tight">Bem-vinda(o) à Sintera</h1>
+        <p className="mt-2 text-sm text-neutral-600">
+          Crie sua senha para acessar a plataforma.
+        </p>
+      </div>
+
+      <form action={aceitar} className="flex flex-col gap-4">
+        <label className="flex flex-col gap-1.5 text-sm">
+          Seu nome
+          <input
+            name="nome"
+            required
+            minLength={2}
+            className="rounded-md border border-neutral-300 px-3 py-2"
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-sm">
+          Senha
+          <input
+            name="senha"
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            className="rounded-md border border-neutral-300 px-3 py-2"
+          />
+        </label>
+
+        <button
+          type="submit"
+          className="rounded-md bg-neutral-900 px-4 py-2 text-white"
+        >
+          Criar acesso
+        </button>
+      </form>
+    </main>
+  );
+}
+```
+
+- [ ] **Step 9: Verificar o fluxo completo manualmente**
+
+Com `npm run dev` rodando e `EMAIL_DRIVER=console` no `.env.local`, criar uma organização e um convite a partir de um script pontual:
+
+```bash
+npx tsx -e "
+import('./src/modules/admin/organizations').then(async (orgs) => {
+  const invs = await import('./src/modules/auth/invitations');
+  const ctx = { userId: process.env.ADMIN_USER_ID, email: '', nome: '', role: 'admin', orgIds: [] };
+  const org = await orgs.criarOrganizacao(ctx, { nome: 'Piloto', slug: 'piloto' });
+  const { url } = await invs.criarConvite(ctx, { email: 'piloto@exemplo.com', papelDestino: 'owner', orgId: org.id });
+  console.log(url);
+});
+"
+```
+
+Definir `ADMIN_USER_ID` com o id de um usuário promovido a admin. Abrir a URL impressa, criar a senha, entrar.
+Expected: `/inicio` mostra papel `owner` e **1 organização vinculada**.
+
+- [ ] **Step 10: Rodar tudo e commitar**
+
+Run: `npm run lint && npm run typecheck && npm run test && npm run build`
+Expected: os quatro passam.
+
+```bash
+git add -A
+git commit -m "feat(auth): convites por e-mail com papel atribuído server-side e auditoria"
+```
+
+---
+
+## Task 8: Guardas de segredo
+
+**Files:**
+- Create: `tests/security/admin-import.test.ts`
+- Create: `scripts/check-bundle-secrets.mjs`
+
+**Interfaces:**
+- Consumes: a árvore de arquivos de `src/` e a saída de build em `.next/`.
+- Produces: nenhum artefato de produção. Produz os dois testes que sustentam as regras globais "service_role em um lugar só" e "nenhum segredo no navegador".
+
+- [ ] **Step 1: Escrever o teste de restrição de import**
+
+Criar `tests/security/admin-import.test.ts`:
+
+```ts
+import { describe, expect, it } from 'vitest';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
+
+const RAIZ = join(process.cwd(), 'src');
+
+/**
+ * Arquivos autorizados a importar o cliente service_role.
+ * Acrescentar a esta lista é uma decisão de segurança: o módulo adicionado
+ * passa a poder ler e escrever qualquer linha de qualquer organização.
+ */
+const ALLOWLIST = [
+  'db/admin.ts',
+  'modules/admin/organizations.ts',
+  'modules/auth/invitations.ts',
+];
+
+async function arquivosTs(dir: string): Promise<string[]> {
+  const entradas = await readdir(dir, { withFileTypes: true });
+  const resultado: string[] = [];
+  for (const e of entradas) {
+    const caminho = join(dir, e.name);
+    if (e.isDirectory()) {
+      resultado.push(...(await arquivosTs(caminho)));
+    } else if (/\.(ts|tsx)$/.test(e.name)) {
+      resultado.push(caminho);
+    }
+  }
+  return resultado;
+}
+
+describe('restrição do cliente service_role', () => {
+  it('somente arquivos da allowlist importam @/db/admin', async () => {
+    const arquivos = await arquivosTs(RAIZ);
+    expect(arquivos.length).toBeGreaterThan(5);
+
+    const infratores: string[] = [];
+    for (const arquivo of arquivos) {
+      const conteudo = await readFile(arquivo, 'utf8');
+      const importa = /from\s+['"](@\/db\/admin|.*\/db\/admin)['"]/.test(conteudo);
+      if (!importa) continue;
+
+      const rel = relative(RAIZ, arquivo).split(sep).join('/');
+      if (!ALLOWLIST.includes(rel)) infratores.push(rel);
+    }
+
+    expect(infratores).toEqual([]);
+  });
+
+  it('nenhum componente de cliente lê variáveis secretas', async () => {
+    const arquivos = await arquivosTs(RAIZ);
+
+    const infratores: string[] = [];
+    for (const arquivo of arquivos) {
+      const conteudo = await readFile(arquivo, 'utf8');
+      const ehCliente = /^\s*['"]use client['"]/m.test(conteudo);
+      if (!ehCliente) continue;
+
+      const usaSegredo =
+        /process\.env\.(?!NEXT_PUBLIC_)[A-Z_]+/.test(conteudo) ||
+        /from\s+['"]@\/lib\/env['"]/.test(conteudo);
+
+      if (usaSegredo) infratores.push(relative(RAIZ, arquivo).split(sep).join('/'));
+    }
+
+    expect(infratores).toEqual([]);
+  });
+
+  it('a allowlist não referencia arquivos inexistentes', async () => {
+    const arquivos = (await arquivosTs(RAIZ)).map((a) =>
+      relative(RAIZ, a).split(sep).join('/'),
+    );
+    const fantasmas = ALLOWLIST.filter((p) => !arquivos.includes(p));
+    expect(fantasmas).toEqual([]);
+  });
+});
+```
+
+- [ ] **Step 2: Rodar o teste e confirmar que passa**
+
+Run: `npm run test -- tests/security/admin-import.test.ts`
+Expected: PASS — 3 testes
+
+- [ ] **Step 3: Confirmar que o teste detecta uma violação**
+
+Adicionar temporariamente ao topo de `src/app/(app)/inicio/page.tsx`:
+
+```ts
+import { createAdminClient } from '@/db/admin';
+```
+
+Run: `npm run test -- tests/security/admin-import.test.ts`
+Expected: FAIL — infratores contém `app/(app)/inicio/page.tsx`
+
+**Remover a linha** e rodar de novo.
+Expected: PASS
+
+- [ ] **Step 4: Escrever o scanner de segredos no build**
+
+Criar `scripts/check-bundle-secrets.mjs`:
+
+```js
+import { readdir, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ALVO = '.next';
+
+/**
+ * Variáveis cujo VALOR jamais pode aparecer em código enviado ao navegador.
+ * Comparamos o valor literal, não o nome: é o vazamento que importa.
+ */
+const SEGREDOS = [
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'RESEND_API_KEY',
+  'ANTHROPIC_API_KEY',
+];
+
+const MIN_TAMANHO = 12; // evita falso positivo com valores curtos de teste
+
+if (!existsSync(ALVO)) {
+  console.error(`Pasta ${ALVO} não encontrada. Rode "npm run build" antes.`);
+  process.exit(1);
+}
+
+const valores = SEGREDOS.map((nome) => ({ nome, valor: process.env[nome] })).filter(
+  (s) => typeof s.valor === 'string' && s.valor.length >= MIN_TAMANHO,
+);
+
+if (valores.length === 0) {
+  console.error(
+    'Nenhum segredo definido no ambiente — o scan não verificaria nada. ' +
+      `Defina ao menos uma de: ${SEGREDOS.join(', ')}`,
+  );
+  process.exit(1);
+}
+
+async function arquivos(dir) {
+  const entradas = await readdir(dir, { withFileTypes: true });
+  const saida = [];
+  for (const e of entradas) {
+    const caminho = join(dir, e.name);
+    if (e.isDirectory()) {
+      if (e.name === 'cache') continue;
+      saida.push(...(await arquivos(caminho)));
+    } else if (/\.(js|mjs|json|css|html|txt|map)$/.test(e.name)) {
+      saida.push(caminho);
+    }
+  }
+  return saida;
+}
+
+const encontrados = [];
+for (const arquivo of await arquivos(ALVO)) {
+  const conteudo = await readFile(arquivo, 'utf8');
+  for (const { nome, valor } of valores) {
+    if (conteudo.includes(valor)) encontrados.push(`${nome} em ${arquivo}`);
+  }
+}
+
+if (encontrados.length > 0) {
+  console.error('SEGREDO VAZADO PARA O BUILD:');
+  for (const e of encontrados) console.error(`  - ${e}`);
+  process.exit(1);
+}
+
+console.log(`OK — nenhum dos ${valores.length} segredo(s) verificado(s) apareceu em ${ALVO}.`);
+```
+
+- [ ] **Step 5: Rodar o scanner e confirmar que passa**
+
+```bash
+npm run build
+node --env-file=.env.local scripts/check-bundle-secrets.mjs
+```
+
+Expected: `OK — nenhum dos N segredo(s) verificado(s) apareceu em .next.`
+
+- [ ] **Step 6: Confirmar que o scanner detecta um vazamento real**
+
+Adicionar temporariamente a `src/app/login/page.tsx`, dentro do componente:
+
+```tsx
+const vazamento = process.env.NEXT_PUBLIC_TESTE_VAZAMENTO;
+console.log(vazamento);
+```
+
+E rodar com o valor do service role atribuído a essa variável pública:
+
+```bash
+NEXT_PUBLIC_TESTE_VAZAMENTO="$(grep SUPABASE_SERVICE_ROLE_KEY .env.local | cut -d= -f2-)" npm run build
+node --env-file=.env.local scripts/check-bundle-secrets.mjs
+```
+
+Expected: FAIL — `SEGREDO VAZADO PARA O BUILD: SUPABASE_SERVICE_ROLE_KEY em .next/...`, saída com código 1.
+
+**Remover as duas linhas de `login/page.tsx`**, rodar `npm run build` e o scanner de novo.
+Expected: OK
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add -A
+git commit -m "test(security): guarda de import do service_role e scanner de segredos no build"
+```
+
+---
+
+## Task 9: Integração contínua e deploy
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+- Modify: `docs/DECISIONS.md` (registrar ADR-017)
+
+**Interfaces:**
+- Consumes: todos os scripts de `package.json` e os testes das tarefas anteriores.
+- Produces: pipeline que bloqueia publicação quando lint, typecheck, testes, build ou scan de segredos falham; e migrations aplicadas automaticamente em produção.
+
+- [ ] **Step 1: Publicar o repositório no GitHub**
+
+```bash
+git remote add origin git@github.com:<usuario>/sintera.git
+git push -u origin main
+```
+
+- [ ] **Step 2: Escrever o workflow de CI**
+
+Criar `.github/workflows/ci.yml`:
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Instalar Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Subir o Supabase local
+        run: supabase start
+
+      - name: Gerar o ambiente de testes
+        run: node scripts/write-test-env.mjs
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Testes
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.CI_ANON_KEY_PLACEHOLDER }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.CI_SERVICE_KEY_PLACEHOLDER }}
+          EMAIL_DRIVER: console
+          EMAIL_FROM: Sintera <ci@exemplo.com>
+          APP_URL: http://localhost:3000
+
+      - name: Scan de segredos no build
+        run: node scripts/check-bundle-secrets.mjs
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.CI_SERVICE_KEY_PLACEHOLDER }}
+
+  migrar:
+    needs: verificar
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Aplicar migrations em produção
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          supabase link --project-ref ${{ secrets.SUPABASE_PROJECT_REF }}
+          supabase db push
+```
+
+**Secrets a cadastrar no GitHub** (Settings → Secrets and variables → Actions):
+
+| Secret | Onde encontrar |
+|---|---|
+| `CI_ANON_KEY_PLACEHOLDER` | Qualquer string longa de 40+ caracteres. É só para o build compilar; não dá acesso a nada. |
+| `CI_SERVICE_KEY_PLACEHOLDER` | Idem, e diferente do anterior. É o valor que o scanner procura no build. |
+| `SUPABASE_ACCESS_TOKEN` | Supabase → Account → Access Tokens |
+| `SUPABASE_DB_PASSWORD` | Senha do banco definida ao criar o projeto |
+| `SUPABASE_PROJECT_REF` | Supabase → Project Settings → General → Reference ID |
+
+Os dois primeiros são deliberadamente valores falsos: o build de CI não precisa acessar o Supabase real, e assim nenhuma chave verdadeira circula no pipeline de verificação.
+
+- [ ] **Step 3: Empurrar e confirmar que o CI passa**
+
+```bash
+git add -A
+git commit -m "ci: lint, typecheck, testes, build, scan de segredos e migrations automáticas"
+git push
+```
+
+Abrir a aba Actions no GitHub.
+Expected: o job `verificar` passa e, em seguida, `migrar` aplica as quatro migrations no projeto Supabase de produção.
+
+- [ ] **Step 4: Confirmar que o CI bloqueia uma regressão**
+
+Criar um branch com uma quebra deliberada de RLS:
+
+```bash
+git checkout -b teste/ci-bloqueia
+```
+
+Criar `supabase/migrations/0099_tabela_insegura.sql`:
+
+```sql
+create table public.tabela_insegura (
+  id uuid primary key default gen_random_uuid(),
+  org_id uuid,
+  segredo text
+);
+```
+
+```bash
+git add -A && git commit -m "test: tabela sem RLS para verificar o CI" && git push -u origin teste/ci-bloqueia
+```
+
+Abrir o Pull Request.
+Expected: o CI **falha** em `tests/db/rls-enabled.test.ts` com `expected [ 'tabela_insegura' ] to deeply equal []`.
+
+Apagar o branch e o arquivo:
+
+```bash
+git checkout main
+git branch -D teste/ci-bloqueia
+git push origin --delete teste/ci-bloqueia
+```
+
+- [ ] **Step 5: Configurar o deploy na Vercel**
+
+No painel da Vercel: importar o repositório `sintera`, framework Next.js, região de execução `gru1` (São Paulo).
+
+Cadastrar as variáveis de ambiente em Production e Preview:
+
+```
+NEXT_PUBLIC_SUPABASE_URL       = URL do projeto Supabase
+NEXT_PUBLIC_SUPABASE_ANON_KEY  = anon key do projeto
+SUPABASE_SERVICE_ROLE_KEY      = service_role key do projeto
+EMAIL_DRIVER                   = resend
+RESEND_API_KEY                 = chave do Resend
+EMAIL_FROM                     = Sintera <ola@seudominio.com>
+APP_URL                        = https://<dominio-da-vercel>
+```
+
+- [ ] **Step 6: Verificar o deploy**
+
+Fazer um push vazio para disparar:
+
+```bash
+git commit --allow-empty -m "chore: verificar deploy"
+git push
+```
+
+Abrir a URL de produção.
+Expected: redireciona para `/login` e a página carrega.
+
+Criar o primeiro admin no Supabase de produção — SQL Editor do painel:
+
+```sql
+-- Substitua pelo e-mail do usuário já cadastrado que será admin.
+update public.users
+   set papel_plataforma = 'admin'
+ where email = 'seu-email@exemplo.com';
+```
+
+Entrar com esse usuário em produção.
+Expected: `/inicio` mostra papel `admin`.
+
+- [ ] **Step 7: Confirmar que as migrations são reversíveis**
+
+Rodar localmente:
+
+```bash
+npm run db:reset
+```
+
+Expected: o banco é recriado do zero aplicando as quatro migrations em ordem, sem erro. É essa reprodutibilidade que torna as migrations reversíveis na prática — o histórico versionado reconstrói qualquer estado.
+
+- [ ] **Step 8: Registrar a decisão**
+
+Acrescentar ao final de `docs/DECISIONS.md`:
+
+```markdown
+---
+
+## ADR-017 — Verificação em CI antes de qualquer publicação
+**2026-08-10 · Aceita**
+
+**Decisão.** O GitHub Actions roda lint, typecheck, testes contra um Postgres real,
+build e scan de segredos. Migrations em produção são aplicadas por um job separado,
+apenas em `main`, e somente depois da verificação passar.
+
+**Motivo.** Os testes de isolamento por RLS só têm valor se for impossível publicar
+sem eles. O CI é o que converte a intenção em garantia.
+
+**Consequência.** Nenhum merge com tabela sem RLS ou vazamento de segredo chega a
+produção. O pipeline leva alguns minutos por causa do `supabase start`.
+```
+
+- [ ] **Step 9: Atualizar o backlog com as dívidas aceitas**
+
+Substituir a seção de dívidas técnicas em `docs/BACKLOG.md` por:
+
+```markdown
+Cada dívida assumida durante uma fatia vertical é registrada aqui com data, motivo e
+condição de pagamento.
+
+| Data | Dívida | Por quê | Quando pagar |
+|---|---|---|---|
+| 2026-08-10 | Sem recuperação de senha | Fase 0 usa convites; ninguém esqueceu senha ainda | Fatia Vertical 1, antes do primeiro piloto |
+| 2026-08-10 | Sem verificação de e-mail no aceite de convite | O convite chega no e-mail — receber o link já prova posse | Se abrirmos cadastro sem convite |
+| 2026-08-10 | Painel do admin é script, não tela | Criar organizações e convites é raro e feito pela fundadora | Fatia Vertical 2, quando houver mais de 3 organizações |
+| 2026-08-10 | Sem rate limit no login | Supabase Auth já limita por IP no plano gratuito | Antes do lançamento público |
+| 2026-08-10 | Sem teste E2E de navegador | Os testes de RLS cobrem o risco real da Fase 0 | Fatia Vertical 1, com os 2 testes de fumaça |
+```
+
+- [ ] **Step 10: Commit final**
+
+```bash
+git add -A
+git commit -m "docs: ADR-017 sobre CI e registro das dívidas técnicas da Fase 0"
+git push
+```
+
+---
+
+## Critérios de aceite da Fase 0 — verificação final
+
+Rodar esta lista antes de declarar a fase concluída. Cada item aponta o comando ou a evidência.
+
+- [ ] **Admin cria organização e convida empresário; o convite chega por e-mail e o cadastro funciona** — verificado na Tarefa 7, Step 9, e em produção com `EMAIL_DRIVER=resend`.
+- [ ] **Toda tabela tem RLS** — `npm run test -- tests/db/rls-enabled.test.ts`
+- [ ] **Org A não lê nenhuma linha da Org B** — `npm run test -- tests/db/isolation.test.ts`, com a verificação de que o teste detecta um vazamento real (Tarefa 5, Step 3).
+- [ ] **Nenhum segredo no bundle; o build falha se houver** — `npm run build && node --env-file=.env.local scripts/check-bundle-secrets.mjs`, com a verificação de que o scanner detecta um vazamento real (Tarefa 8, Step 6).
+- [ ] **`git push` publica em produção; migrations versionadas e reversíveis** — Tarefa 9, Steps 6 e 7.
+- [ ] **CI roda lint, typecheck e testes; falha bloqueia publicação** — Tarefa 9, Step 4.
+- [ ] **Papel de plataforma não é escalável pelo cliente** — `npm run test -- tests/db/users.test.ts`
+
+**Contagem esperada de testes ao final:** 4 (env) + 2 (guarda RLS) + 7 (users) + 6 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos) = **35 testes**.
+
+---
+
+## O que a Fase 0 deliberadamente NÃO entrega
+
+Registrado para que ninguém confunda ausência com esquecimento:
+
+- Nenhuma tabela de produto — `org_profiles`, `cases`, `pulse_*`, `consultations` e as demais chegam na Fatia Vertical 1.
+- Nenhuma chamada a LLM, nenhum prompt, nenhuma tabela `ai_*` ou `jobs`.
+- Nenhuma tela além de login, aceite de convite e uma página inicial mínima.
+- Nenhum trabalho de design visual — a identidade da interface é tratada na Fatia Vertical 1, quando houver telas que a justifiquem.
