@@ -779,6 +779,11 @@ describe('users e org_members', () => {
     expect(vistas).toEqual(['empresa-a']);
   });
 
+  // Duas camadas recusam esta escrita: a permissão de tabela (authenticated não
+  // tem insert em org_members) e, se um dia tivesse, a ausência de política.
+  // O teste afirma o RESULTADO — a escrita não acontece — em vez de casar com a
+  // mensagem de uma camada específica. Qual delas recusou é detalhe de
+  // implementação; que a linha não exista é a garantia.
   it('impede o membro de se vincular a uma organização alheia', async () => {
     const ana = await createTestUser('ana5@exemplo.com', { nome: 'Ana' });
     const orgB = await criarOrg('Empresa B', 'empresa-b5');
@@ -791,7 +796,34 @@ describe('users e org_members', () => {
           [orgB, ana.id],
         );
       }),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/permission denied|row-level security/i);
+
+    const vinculos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.org_members where user_id = $1`,
+        [ana.id],
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(vinculos).toBe(0);
+  });
+
+  // A invariante de desenho, testada diretamente em vez de inferida de uma
+  // mensagem de erro: vínculos entre pessoa e organização nascem apenas pelo
+  // servidor, no aceite de convite. Conceder insert aqui quebraria a Tarefa 7.
+  it('não concede escrita de vínculos a nenhum cliente', async () => {
+    const privilegios = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ comando: string; papel: string; tem: boolean }>(
+        `select comando, papel,
+                has_table_privilege(papel, 'public.org_members', comando) as tem
+           from unnest(array['INSERT','UPDATE','DELETE']) as comando,
+                unnest(array['anon','authenticated'])     as papel`,
+      );
+      return rows.filter((r) => r.tem).map((r) => `${r.papel} tem ${r.comando}`);
+    });
+
+    expect(privilegios).toEqual([]);
   });
 });
 ```
@@ -1185,6 +1217,9 @@ describe('advisor_profiles, consents e audit_log', () => {
     expect(total).toBe(1);
   });
 
+  // Mesma lógica do teste de vínculos na Tarefa 3: a recusa vem da permissão de
+  // tabela (authenticated só tem select em audit_log), não da política. Afirmamos
+  // o resultado — nada foi gravado — e não a mensagem de uma camada específica.
   it('impede usuário comum de escrever no log de auditoria', async () => {
     const ana = await createTestUser('ana-audit2@exemplo.com');
 
@@ -1196,7 +1231,31 @@ describe('advisor_profiles, consents e audit_log', () => {
           [ana.id],
         );
       }),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/permission denied|row-level security/i);
+
+    const total = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.audit_log where acao = 'forjado'`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(total).toBe(0);
+  });
+
+  // Invariante de desenho: o log é append-only e escrito só por service_role.
+  it('não concede escrita de auditoria a nenhum cliente', async () => {
+    const privilegios = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ comando: string; papel: string; tem: boolean }>(
+        `select comando, papel,
+                has_table_privilege(papel, 'public.audit_log', comando) as tem
+           from unnest(array['INSERT','UPDATE','DELETE']) as comando,
+                unnest(array['anon','authenticated'])     as papel`,
+      );
+      return rows.filter((r) => r.tem).map((r) => `${r.papel} tem ${r.comando}`);
+    });
+
+    expect(privilegios).toEqual([]);
   });
 });
 ```
