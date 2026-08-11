@@ -42,4 +42,34 @@ describe('guarda de RLS', () => {
 
     expect(semPolitica).toEqual([]);
   });
+
+  it('todo comando com política tem grant correspondente para authenticated', async () => {
+    const lacunas = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ tablename: string; cmd: string }>(
+        `select distinct tablename, cmd
+           from pg_policies
+          where schemaname = 'public'
+          order by tablename, cmd`,
+      );
+
+      const faltando: string[] = [];
+      for (const { tablename, cmd } of rows) {
+        const comandos =
+          cmd === 'ALL' ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] : [cmd];
+
+        for (const comando of comandos) {
+          const { rows: priv } = await c.query<{ ok: boolean }>(
+            `select has_table_privilege('authenticated', $1::regclass, $2) as ok`,
+            [`public.${tablename}`, comando],
+          );
+          if (!priv[0]?.ok) {
+            faltando.push(`authenticated não tem ${comando} em ${tablename}`);
+          }
+        }
+      }
+      return faltando;
+    });
+
+    expect(lacunas).toEqual([]);
+  });
 });
