@@ -15,6 +15,7 @@
 Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada tarefa as incluem implicitamente.
 
 - **Toda tabela em `public` tem `enable row level security`.** Sem exceção. Há um teste que varre o catálogo do Postgres e falha se alguma escapar.
+- **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration concede o mínimo que suas próprias políticas exigem: `authenticated` recebe apenas os comandos para os quais existe política; `service_role` recebe DML completo; **`anon` não recebe nada**. Isso é defesa em profundidade: mesmo que uma política saia errada, a falta do `grant` ainda barra a operação.
 - **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
 - **Nenhum segredo pode chegar ao navegador.** Somente variáveis com prefixo `NEXT_PUBLIC_` são expostas. `scripts/check-bundle-secrets.mjs` varre o build e falha se um valor secreto aparecer.
 - **O papel do usuário nunca vem do cliente.** `papel_plataforma` é sempre `'owner'` na criação; qualquer outro valor é atribuído server-side a partir de um convite ou por migration.
@@ -951,6 +952,85 @@ create policy organizations_atualiza_owner_ou_admin
     )
   )
   with check (true);
+
+-- ---------------------------------------------------------------------------
+-- Permissões de tabela
+--
+-- RLS só é avaliada DEPOIS da permissão de tabela. Sem grant, o Postgres
+-- responde `permission denied` e a política nunca roda. Concedemos apenas os
+-- comandos para os quais existe política — se uma política sair errada, a
+-- ausência de grant ainda barra a operação.
+--
+-- `organizations` foi criada em 0001 sem grants; corrigimos aqui, sem editar
+-- aquela migration.
+--
+-- `anon` não recebe nada: nenhuma tela pública lê estas tabelas.
+-- ---------------------------------------------------------------------------
+grant select, update                   on public.organizations to authenticated;
+grant select, insert, update, delete   on public.organizations to service_role;
+
+grant select, update                   on public.users         to authenticated;
+grant select, insert, update, delete   on public.users         to service_role;
+
+-- Sem insert/update/delete para authenticated: vínculos nascem apenas pelo
+-- servidor, no aceite de convite (Tarefa 7).
+grant select                           on public.org_members   to authenticated;
+grant select, insert, update, delete   on public.org_members   to service_role;
+```
+
+- [ ] **Step 3b: Fixar a exposição automática como desligada**
+
+Em `supabase/config.toml`, na seção `[api]`, deixar explícito:
+
+```toml
+auto_expose_new_tables = false
+```
+
+O comportamento legado de conceder permissões automaticamente a toda tabela nova
+está sendo removido pelo Supabase. Depender dele significaria o projeto quebrar
+sozinho numa data futura. Além disso, a exposição automática concede os quatro
+comandos a `anon` e `authenticated` em tudo, deixando a RLS como única barreira.
+Grants explícitos nos dão uma segunda.
+
+- [ ] **Step 3c: Adicionar a guarda de permissões ao teste de catálogo**
+
+Uma política para um comando que o papel não tem permissão de executar é uma
+mentira: ela promete um acesso que o Postgres nega antes de chegar nela. Este
+teste torna essa incoerência impossível de passar despercebida — e vale para
+todas as tabelas das Tarefas 4 e 7 também.
+
+Acrescentar a `tests/db/rls-enabled.test.ts`:
+
+```ts
+  it('todo comando com política tem grant correspondente para authenticated', async () => {
+    const lacunas = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ tablename: string; cmd: string }>(
+        `select distinct tablename, cmd
+           from pg_policies
+          where schemaname = 'public'
+          order by tablename, cmd`,
+      );
+
+      const faltando: string[] = [];
+      for (const { tablename, cmd } of rows) {
+        const comandos =
+          cmd === 'ALL' ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] : [cmd];
+
+        for (const comando of comandos) {
+          const { rows: priv } = await c.query<{ ok: boolean }>(
+            `select has_table_privilege('authenticated', $1::regclass, $2) as ok`,
+            [`public.${tablename}`, comando],
+          );
+          if (!priv[0]?.ok) {
+            faltando.push(`authenticated não tem ${comando} em ${tablename}`);
+          }
+        }
+      }
+      return faltando;
+    });
+
+    expect(lacunas).toEqual([]);
+  });
 ```
 
 Aplicar: `npm run db:reset`
@@ -1210,6 +1290,22 @@ create policy audit_log_le_admin
   using (public.is_admin());
 
 -- Sem política de insert: apenas service_role escreve.
+
+-- ---------------------------------------------------------------------------
+-- Permissões de tabela — ver a constraint global sobre grants explícitos.
+-- `anon` não recebe nada.
+-- ---------------------------------------------------------------------------
+grant select, update                 on public.advisor_profiles to authenticated;
+grant select, insert, update, delete on public.advisor_profiles to service_role;
+
+grant select, insert                 on public.consents         to authenticated;
+grant select, insert, update, delete on public.consents         to service_role;
+
+-- Só select: o log é append-only e escrito exclusivamente por service_role.
+-- O grant de select existe porque a admin é um usuário `authenticated`, e é a
+-- política `audit_log_le_admin` que a distingue dos demais.
+grant select                         on public.audit_log        to authenticated;
+grant insert, select                 on public.audit_log        to service_role;
 ```
 
 Aplicar: `npm run db:reset`
@@ -1863,6 +1959,17 @@ alter table public.invitations enable row level security;
 create policy invitations_le_admin
   on public.invitations for select
   using (public.is_admin());
+
+-- ---------------------------------------------------------------------------
+-- Permissões de tabela — ver a constraint global sobre grants explícitos.
+--
+-- `authenticated` recebe apenas select, porque só existe política de select
+-- (e ela ainda exige is_admin()). Criação e consumo de convites passam
+-- exclusivamente por service_role. `anon` não recebe nada: quem clica no link
+-- do convite ainda não tem sessão, e o aceite roda no servidor.
+-- ---------------------------------------------------------------------------
+grant select                         on public.invitations to authenticated;
+grant select, insert, update, delete on public.invitations to service_role;
 ```
 
 Aplicar: `npm run db:reset`
