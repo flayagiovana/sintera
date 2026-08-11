@@ -15,7 +15,10 @@
 Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada tarefa as incluem implicitamente.
 
 - **Toda tabela em `public` tem `enable row level security`.** Sem exceção. Há um teste que varre o catálogo do Postgres e falha se alguma escapar.
-- **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration concede o mínimo que suas próprias políticas exigem: `authenticated` recebe apenas os comandos para os quais existe política; `service_role` recebe DML completo; **`anon` não recebe nada**. Isso é defesa em profundidade: mesmo que uma política saia errada, a falta do `grant` ainda barra a operação.
+- **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration **primeiro revoga** (`revoke all ... from anon, authenticated`) e depois concede o mínimo que suas próprias políticas exigem. O revoke não é cerimônia: o bootstrap do Supabase concede `TRUNCATE` por padrão, e **RLS não se aplica a TRUNCATE** — quem o possui apaga a tabela inteira, de todos os inquilinos, numa instrução.
+- **`update` é concedido coluna a coluna, nunca por tabela.** Update de tabela inteira deixa o cliente reescrever qualquer coluna que a política não fixe explicitamente — inclusive colunas que ainda não existem. `with check (true)` é proibido: ele não restringe nada.
+- **`anon` não recebe nada, e há um teste que prova isso.** `service_role` recebe DML completo.
+- **Toda view em `public` precisa de `security_invoker = true`.** Sem isso ela roda com os privilégios de quem a criou, ignora a RLS das tabelas por baixo, e o PostgREST a expõe — devolvendo linhas de todos os inquilinos com a suíte de testes verde. Há um teste que falha se alguma view escapar.
 - **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
 - **Nenhum segredo pode chegar ao navegador.** Somente variáveis com prefixo `NEXT_PUBLIC_` são expostas. `scripts/check-bundle-secrets.mjs` varre o build e falha se um valor secreto aparecer.
 - **O papel do usuário nunca vem do cliente.** `papel_plataforma` é sempre `'owner'` na criação; qualquer outro valor é atribuído server-side a partir de um convite ou por migration.
@@ -748,7 +751,7 @@ describe('users e org_members', () => {
           [ana.id],
         );
       }),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/permission denied|row-level security/i);
 
     const papel = await withServiceRole(async (c) => {
       const { rows } = await c.query<{ papel_plataforma: string }>(
@@ -859,10 +862,13 @@ security definer
 set search_path = ''
 as $$
 begin
+  -- `coalesce` no e-mail: login anônimo, por telefone e alguns provedores OAuth
+  -- criam auth.users com email NULL. Como este trigger roda dentro da transação
+  -- do cadastro, uma violação de not-null aqui derrubaria o cadastro inteiro.
   insert into public.users (id, email, nome)
   values (
     new.id,
-    new.email,
+    coalesce(new.email, ''),
     coalesce(new.raw_user_meta_data ->> 'nome', '')
   );
   return new;
@@ -872,6 +878,32 @@ $$;
 create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_auth_user();
+
+-- Mantém o espelho em dia quando o e-mail muda no auth (fluxo de verificação).
+-- Sem isto o espelho diverge silenciosamente da fonte de verdade.
+create function public.handle_auth_user_updated()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.users
+     set email = coalesce(new.email, '')
+   where id = new.id;
+  return new;
+end;
+$$;
+
+create trigger on_auth_user_updated
+  after update of email on auth.users
+  for each row execute function public.handle_auth_user_updated();
+
+-- auth.users.email é único; o espelho acompanha. O índice é parcial porque
+-- provedores sem e-mail (telefone, login anônimo) gravam string vazia.
+create unique index users_email_unico
+  on public.users (email)
+  where email <> '';
 
 -- ---------------------------------------------------------------------------
 -- Membros de organização
@@ -943,22 +975,28 @@ $$;
 -- ---------------------------------------------------------------------------
 alter table public.users enable row level security;
 
+-- Nota sobre `(select ...)`: envolver a chamada faz o planejador avaliá-la UMA
+-- vez por consulta (InitPlan) em vez de uma vez por linha varrida. Sem isso,
+-- toda tabela protegida do produto paga uma chamada de função por linha.
+-- Corrigir aqui é barato; corrigir depois de dez tabelas copiarem o padrão, não.
+
 create policy users_le_proprio_ou_admin
   on public.users for select
-  using (id = auth.uid() or public.is_admin());
+  using (id = auth.uid() or (select public.is_admin()));
 
--- O usuário edita nome e e-mail, nunca o papel. A cláusula `with check`
--- compara o papel resultante com o papel atual lido sem RLS.
+-- O usuário edita apenas o próprio nome. `papel_plataforma` é comparado com o
+-- valor anterior — `platform_role()` é `stable`, então lê o snapshot de antes
+-- da escrita. Esta é a segunda camada; a primeira é o grant por coluna abaixo.
 create policy users_atualiza_proprio_sem_papel
   on public.users for update
   using (id = auth.uid())
-  with check (id = auth.uid() and papel_plataforma = public.platform_role());
+  with check (id = auth.uid() and papel_plataforma = (select public.platform_role()));
 
 alter table public.org_members enable row level security;
 
 create policy org_members_le_da_propria_org
   on public.org_members for select
-  using (public.has_org_access(org_id));
+  using (org_id in (select public.member_org_ids()));
 
 -- Nenhuma política de insert, update ou delete: vínculos são criados apenas
 -- por service_role, no aceite de convite.
@@ -970,12 +1008,16 @@ drop policy organizations_sem_acesso_cliente on public.organizations;
 
 create policy organizations_le_das_proprias
   on public.organizations for select
-  using (public.has_org_access(id));
+  using (id in (select public.member_org_ids()) or (select public.is_admin()));
 
+-- `with check` repete o `using`: a linha resultante precisa continuar sendo uma
+-- organização do próprio usuário. NUNCA use `with check (true)` aqui — ela
+-- deixaria toda coluna presente e futura da tabela editável pelo cliente.
+-- Quais COLUNAS podem mudar é decidido pelo grant por coluna, mais abaixo.
 create policy organizations_atualiza_owner_ou_admin
   on public.organizations for update
   using (
-    public.is_admin()
+    (select public.is_admin())
     or exists (
       select 1 from public.org_members m
        where m.org_id = organizations.id
@@ -983,7 +1025,15 @@ create policy organizations_atualiza_owner_ou_admin
          and m.papel = 'owner'
     )
   )
-  with check (true);
+  with check (
+    (select public.is_admin())
+    or exists (
+      select 1 from public.org_members m
+       where m.org_id = organizations.id
+         and m.user_id = auth.uid()
+         and m.papel = 'owner'
+    )
+  );
 
 -- ---------------------------------------------------------------------------
 -- Permissões de tabela
@@ -998,17 +1048,59 @@ create policy organizations_atualiza_owner_ou_admin
 --
 -- `anon` não recebe nada: nenhuma tela pública lê estas tabelas.
 -- ---------------------------------------------------------------------------
-grant select, update                   on public.organizations to authenticated;
-grant select, insert, update, delete   on public.organizations to service_role;
+-- PRIMEIRO revogar o que o bootstrap do Supabase concedeu por padrão. `anon` e
+-- `authenticated` herdam TRUNCATE, REFERENCES, TRIGGER e MAINTAIN de
+-- `alter default privileges`. TRUNCATE é especialmente grave: **RLS não se
+-- aplica a TRUNCATE** — quem o possui apaga a tabela inteira, de todos os
+-- inquilinos, numa instrução. "anon não recebe nada" precisa ser verdade de
+-- fato, não de intenção.
+revoke all on public.organizations from anon, authenticated;
+revoke all on public.users         from anon, authenticated;
+revoke all on public.org_members   from anon, authenticated;
 
-grant select, update                   on public.users         to authenticated;
-grant select, insert, update, delete   on public.users         to service_role;
+-- Agora conceder o mínimo, COLUNA A COLUNA no update.
+--
+-- Update por tabela inteira deixaria o cliente reescrever qualquer coluna que a
+-- política não fixasse explicitamente — inclusive colunas que ainda nem existem.
+-- Duas consequências concretas que isso já teria causado:
+--   · `organizations.status`: uma organização suspensa se reativaria sozinha.
+--   · `organizations.slug`: sendo único, tentar gravar o slug de outra empresa
+--     devolve erro de duplicidade — um oráculo para enumerar a lista de clientes.
+--   · `users.email`: o espelho passaria a mentir, e a Tarefa 7 casa convites
+--     por e-mail. Forjar o espelho seria entrar na organização de outra pessoa.
+grant select                         on public.organizations to authenticated;
+grant update (nome)                  on public.organizations to authenticated;
+grant select, insert, update, delete on public.organizations to service_role;
+
+grant select                         on public.users         to authenticated;
+grant update (nome)                  on public.users         to authenticated;
+grant select, insert, update, delete on public.users         to service_role;
 
 -- Sem insert/update/delete para authenticated: vínculos nascem apenas pelo
 -- servidor, no aceite de convite (Tarefa 7).
-grant select                           on public.org_members   to authenticated;
-grant select, insert, update, delete   on public.org_members   to service_role;
+grant select                         on public.org_members   to authenticated;
+grant select, insert, update, delete on public.org_members   to service_role;
+
+-- Funções recebem EXECUTE para PUBLIC por padrão do PostgreSQL. Nenhuma delas
+-- vaza dados com auth.uid() nulo, mas postura implícita foi exatamente o que já
+-- custou uma rodada nesta tarefa. Tornar explícito.
+revoke execute on function
+  public.platform_role(), public.is_admin(),
+  public.member_org_ids(), public.has_org_access(uuid)
+  from public;
+
+grant execute on function
+  public.platform_role(), public.is_admin(),
+  public.member_org_ids(), public.has_org_access(uuid)
+  to authenticated, service_role;
 ```
+
+> **Armadilha para tarefas futuras.** A ausência de recursão nas políticas depende
+> de as funções serem `security definer` e de as tabelas **não** terem
+> `force row level security`. Ativar `force` em `users` ou `org_members` parece
+> um endurecimento razoável e quebraria tudo com *"infinite recursion detected in
+> policy"*, porque o dono da tabela deixaria de contornar a própria RLS.
+> Não ative.
 
 - [ ] **Step 3b: Fixar a exposição automática como desligada**
 
@@ -1034,34 +1126,100 @@ todas as tabelas das Tarefas 4 e 7 também.
 Acrescentar a `tests/db/rls-enabled.test.ts`:
 
 ```ts
-  it('todo comando com política tem grant correspondente para authenticated', async () => {
-    const lacunas = await withServiceRole(async (c) => {
-      const { rows } = await c.query<{ tablename: string; cmd: string }>(
-        `select distinct tablename, cmd
-           from pg_policies
-          where schemaname = 'public'
-          order by tablename, cmd`,
+  // Guarda bidirecional. Um sentido: política sem grant é uma promessa que o
+  // Postgres nega antes de consultá-la. O outro sentido, mais perigoso: grant
+  // sem política é acesso concedido que nenhuma regra restringe.
+  //
+  // `has_any_column_privilege` em vez de `has_table_privilege` porque
+  // concedemos update coluna a coluna — o segundo devolve false nesse caso.
+  it('grants e políticas estão em correspondência exata para authenticated', async () => {
+    const problemas = await withServiceRole(async (c) => {
+      const { rows: tabelas } = await c.query<{ nome: string }>(
+        `select tablename as nome from pg_tables
+          where schemaname = 'public' and tablename not like 'supabase_%'
+          order by 1`,
       );
 
-      const faltando: string[] = [];
-      for (const { tablename, cmd } of rows) {
-        const comandos =
-          cmd === 'ALL' ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] : [cmd];
+      const { rows: politicas } = await c.query<{ nome: string; cmd: string }>(
+        `select distinct tablename as nome, cmd from pg_policies
+          where schemaname = 'public'
+            and (roles::text[] && array['public','authenticated'])`,
+      );
 
-        for (const comando of comandos) {
-          const { rows: priv } = await c.query<{ ok: boolean }>(
-            `select has_table_privilege('authenticated', $1::regclass, $2) as ok`,
-            [`public.${tablename}`, comando],
+      const achados: string[] = [];
+      const COMANDOS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const;
+
+      for (const { nome } of tabelas) {
+        const declarados = new Set<string>();
+        for (const p of politicas.filter((p) => p.nome === nome)) {
+          if (p.cmd === 'ALL') COMANDOS.forEach((cm) => declarados.add(cm));
+          else declarados.add(p.cmd);
+        }
+
+        for (const comando of COMANDOS) {
+          const { rows } = await c.query<{ tem: boolean }>(
+            `select has_any_column_privilege('authenticated', $1::regclass, $2) as tem`,
+            [`public.${nome}`, comando],
           );
-          if (!priv[0]?.ok) {
-            faltando.push(`authenticated não tem ${comando} em ${tablename}`);
+          const temGrant = rows[0]!.tem;
+          const temPolitica = declarados.has(comando);
+
+          if (temPolitica && !temGrant) {
+            achados.push(`${nome}: política de ${comando} sem grant`);
+          }
+          if (temGrant && !temPolitica) {
+            achados.push(`${nome}: grant de ${comando} sem política`);
           }
         }
       }
-      return faltando;
+      return achados;
     });
 
-    expect(lacunas).toEqual([]);
+    expect(problemas).toEqual([]);
+  });
+
+  it('anon não tem privilégio algum em nenhuma tabela', async () => {
+    const concedidos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: anon tem %s', t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE',
+                             'REFERENCES','TRIGGER']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('anon', format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(concedidos).toEqual([]);
+  });
+
+  // Views são o buraco mais provável deste produto. Uma view sem
+  // `security_invoker` roda com os privilégios de quem a criou, ignora a RLS
+  // das tabelas por baixo, e o PostgREST a expõe automaticamente. O resultado
+  // é uma consulta que devolve as linhas de todos os inquilinos — com a suíte
+  // de testes inteira verde, porque nenhuma outra guarda olha para views.
+  it('toda view em public roda com os privilégios de quem consulta', async () => {
+    const inseguras = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ nome: string }>(
+        `select c.relname as nome
+           from pg_class c
+           join pg_namespace n on n.oid = c.relnamespace
+          where n.nspname = 'public'
+            and c.relkind in ('v', 'm')
+            and coalesce(
+                  (select option_value from pg_options_to_table(c.reloptions)
+                    where option_name = 'security_invoker'),
+                  'false'
+                ) <> 'true'
+          order by 1`,
+      );
+      return rows.map((r) => r.nome);
+    });
+
+    expect(inseguras).toEqual([]);
   });
 ```
 
@@ -1354,8 +1512,15 @@ create policy audit_log_le_admin
 -- Permissões de tabela — ver a constraint global sobre grants explícitos.
 -- `anon` não recebe nada.
 -- ---------------------------------------------------------------------------
-grant select, update                 on public.advisor_profiles to authenticated;
-grant select, insert, update, delete on public.advisor_profiles to service_role;
+revoke all on public.advisor_profiles from anon, authenticated;
+revoke all on public.consents         from anon, authenticated;
+revoke all on public.audit_log        from anon, authenticated;
+
+-- Update coluna a coluna: `status` e `prazo_padrao_dias` são decisões da
+-- facilitadora, não do advisor sobre si mesmo.
+grant select                              on public.advisor_profiles to authenticated;
+grant update (nome_publico, tecnicas, bio) on public.advisor_profiles to authenticated;
+grant select, insert, update, delete      on public.advisor_profiles to service_role;
 
 grant select, insert                 on public.consents         to authenticated;
 grant select, insert, update, delete on public.consents         to service_role;
@@ -2027,6 +2192,8 @@ create policy invitations_le_admin
 -- exclusivamente por service_role. `anon` não recebe nada: quem clica no link
 -- do convite ainda não tem sessão, e o aceite roda no servidor.
 -- ---------------------------------------------------------------------------
+revoke all on public.invitations from anon, authenticated;
+
 grant select                         on public.invitations to authenticated;
 grant select, insert, update, delete on public.invitations to service_role;
 ```
