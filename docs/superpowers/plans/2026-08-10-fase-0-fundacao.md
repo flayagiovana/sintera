@@ -175,9 +175,10 @@ config({ path: '.env.test', quiet: true });
     "test": "vitest run",
     "test:watch": "vitest",
     "test:env": "node scripts/write-test-env.mjs",
-    "db:start": "supabase start",
+    "db:start": "supabase start && node scripts/write-test-env.mjs",
+    "db:start:lean": "supabase start --exclude realtime,storage-api,imgproxy,postgres-meta,edge-runtime,logflare,vector,supavisor,mailpit && node scripts/write-test-env.mjs",
     "db:stop": "supabase stop",
-    "db:reset": "supabase db reset",
+    "db:reset": "supabase db reset && node scripts/write-test-env.mjs",
     "check:secrets": "node scripts/check-bundle-secrets.mjs"
   }
 }
@@ -401,9 +402,22 @@ Criar `tests/helpers/db.ts`:
 import { Client } from 'pg';
 import { createClient } from '@supabase/supabase-js';
 
-const CONN =
-  process.env.TEST_DATABASE_URL ??
-  'postgresql://postgres:postgres@127.0.0.1:54322/postgres';
+/**
+ * NUNCA use um valor padrão aqui.
+ *
+ * `resetDb()` abaixo roda `truncate` em todas as tabelas e `delete from
+ * auth.users`. Se esta constante "adivinhasse" um endereço, um ambiente mal
+ * configurado apagaria o banco errado em silêncio — inclusive o de outro
+ * projeto Supabase rodando na mesma máquina em porta vizinha.
+ *
+ * Função destrutiva não tem palpite. Sem configuração, ela para.
+ */
+const CONN = process.env.TEST_DATABASE_URL;
+if (!CONN) {
+  throw new Error(
+    'TEST_DATABASE_URL não definida. Rode `npm run test:env` com o Supabase local no ar.',
+  );
+}
 
 /** Executa SQL como superusuário — ignora RLS. Use para preparar dados. */
 export async function withServiceRole<T>(fn: (c: Client) => Promise<T>): Promise<T> {
