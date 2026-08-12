@@ -18,6 +18,7 @@ Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada 
 - **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration **primeiro revoga** (`revoke all ... from anon, authenticated`) e depois concede o mínimo que suas próprias políticas exigem. O revoke não é cerimônia: o bootstrap do Supabase concede `TRUNCATE` por padrão, e **RLS não se aplica a TRUNCATE** — quem o possui apaga a tabela inteira, de todos os inquilinos, numa instrução.
 - **`insert` e `update` para `authenticated` são concedidos coluna a coluna, nunca por tabela.** Grant de tabela inteira deixa o cliente escrever qualquer coluna que a política não fixe explicitamente — inclusive colunas que **ainda não existem**. Uma coluna acrescentada amanhã nasce escrevível pelo cliente, sem ninguém decidir isso. `with check (true)` é proibido: ele não restringe nada. Vale igualmente para `insert`: `id`, carimbos de tempo e campos de estado devem vir de `default` ou do servidor, nunca do corpo da requisição. Há uma guarda de catálogo que falha se algum grant de `insert` ou `update` a `authenticated` for de tabela inteira. **Se essa guarda incomodar, a resposta é enumerar as colunas, não remover a guarda.**
 - **`anon` não recebe nada, e há um teste que prova isso.** `service_role` recebe DML completo.
+- **`UPDATE` sem `WHERE` não passa pela política de `SELECT`.** No PostgreSQL, um `update` ou `delete` só exige privilégio de leitura quando **referencia colunas** (num `where`, num `returning`, do lado direito de uma atribuição). Sem isso, as políticas de `SELECT` **não são aplicadas**, e a cláusula `using` da política de `UPDATE` passa a ser a única porta. Verificado neste banco: com `select using (dono = auth.uid())` e `update using (true)`, o comando `update t set txt='x' where id=2` afeta **0 linhas**, e `update t set txt='y'` — o mesmo comando sem `where` — afeta **2**, incluindo a linha de outra pessoa. Consequência para os testes: **um teste de escrita cruzada que usa `where` mede a política de `SELECT`, não a de `UPDATE`.** Toda tabela com grant de `update` a `authenticated` precisa de um teste na forma **sem `where`**, com ator estranho, afirmando que apenas a própria linha foi afetada.
 - **Escrita recusada pela RLS não lança exceção — ela afeta zero linhas.** Um `update` ou `delete` cuja cláusula `using` não admite a linha devolve `UPDATE 0`, silenciosamente. Só a *permissão de tabela* ausente e o `with check` violado é que lançam erro. Consequência prática: `rejects.toThrow(...)` é o instrumento **errado** para testar escrita cruzada entre organizações — escrito assim, o teste falha com a política correta e passa com a política quebrada, que é o pior comportamento possível. **Para escrita cruzada, afirme `rowCount === 0`**, e confirme por leitura via `service_role` que o dado não mudou. Isto vale para toda tabela em que `authenticated` tenha grant de `update`.
 - **Toda view em `public` precisa de `security_invoker = true`.** Sem isso ela roda com os privilégios de quem a criou, ignora a RLS das tabelas por baixo, e o PostgREST a expõe — devolvendo linhas de todos os inquilinos com a suíte de testes verde. Há um teste que falha se alguma view escapar.
 - **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
@@ -1019,11 +1020,18 @@ create policy organizations_le_das_proprias
 -- organização do próprio usuário. NUNCA use `with check (true)` aqui — ela
 -- deixaria toda coluna presente e futura da tabela editável pelo cliente.
 -- Quais COLUNAS podem mudar é decidido pelo grant por coluna, mais abaixo.
-create policy organizations_atualiza_owner_ou_admin
+--
+-- SEM ramo `is_admin()`, deliberadamente. `SECURITY_PRIVACY.md` define o papel
+-- admin como "operação da plataforma; gates de aprovação; **sem edição de
+-- conteúdo do cliente**" — e `organizations.nome` é conteúdo do cliente. Um ramo
+-- de admin aqui deixaria a facilitadora renomear a empresa de qualquer cliente,
+-- contradizendo o próprio documento. Nada consome essa escrita: a criação de
+-- organização (Tarefa 7) roda por `service_role`. Permissão sem consumidor é
+-- superfície de graça.
+create policy organizations_atualiza_owner
   on public.organizations for update
   using (
-    (select public.is_admin())
-    or exists (
+    exists (
       select 1 from public.org_members m
        where m.org_id = organizations.id
          and m.user_id = auth.uid()
@@ -1031,8 +1039,7 @@ create policy organizations_atualiza_owner_ou_admin
     )
   )
   with check (
-    (select public.is_admin())
-    or exists (
+    exists (
       select 1 from public.org_members m
        where m.org_id = organizations.id
          and m.user_id = auth.uid()
@@ -1905,6 +1912,49 @@ Além disso:
 > permissão sem consumidor é o oposto de "seguro > conveniente". O que a Tarefa 5
 > deve fazer é **afirmar o comportamento atual num teste**, para que a mudança,
 > quando vier, seja uma decisão registrada e não um efeito colateral.
+
+- [ ] **Step 1c: A forma sem `WHERE`, e o eixo do advisor**
+
+Segunda revisão adversarial. Ver a constraint global sobre `UPDATE` sem `WHERE`:
+os testes de escrita cruzada do Step 1b usam `where`, e por isso medem a política
+de **SELECT**, não a de `UPDATE`. Provado: com uma quebra plausível em
+`advisor_profiles_atualiza_proprio` — chavear no atributo do ator em vez da posse
+da linha — a suíte fica **verde** enquanto uma empresária comum reescreve
+`nome_publico` e `bio` de **todo advisor** com um update sem `where`.
+
+**(a) Teste sem `WHERE` para os três grants de update.** Para `organizations
+(nome)`, `users (nome)` e `advisor_profiles (nome_publico, bio)`: ator estranho à
+linha alvo, `update` **sem `where`**, afirmar `rowCount === 1` (apenas a própria
+linha) e confirmar por `service_role` que a linha alheia não mudou. É a única
+forma que isola a cláusula `using` do `UPDATE` da política de `SELECT`.
+
+**(b) Afirmar a pré-condição dos testes do Step 1b.** Eles só significam algo se
+o ator **enxerga** a linha alvo. Nada afirma isso hoje: se um ramo `is_admin()`
+sumir de uma política de `SELECT`, os três degradam para o caso duplamente
+bloqueado e ficam verdes para sempre, sem sinal. Antes de cada `update`, afirmar
+que o ator vê 1 linha alvo. É a mesma doutrina do controle positivo, aplicada aos
+testes novos.
+
+**(c) O advisor precisa de eixo próprio.** "Advisor nunca acessa a organização" é
+regra inviolável e hoje não tem varredura alguma: o eixo `org_id` não diz nada
+sobre ele (advisor não pertence a organização), e o eixo `user_id` não o alcança
+pelo nome da coluna. Estenda o teste do `solitario` para varrer **todas** as
+tabelas dos dois eixos e afirmar que um advisor não vê linha alguma de cliente.
+
+**(d) Contagem relativa, não absoluta.** O teste da assimetria admin afirma
+`toBe(2)` sobre uma contagem global de organizações, e outros testes criam
+organizações sem limpar. Verde hoje só pela ordem de declaração; quebra com
+`--sequence.shuffle.tests`. Afirmar que as duas organizações do cenário estão
+entre as visíveis, em vez do total.
+
+**(e) Oitava guarda de catálogo: nenhuma política permissiva para
+`authenticated`.** Uma tabela nova com `using (true)` passa por **todas as sete**
+guardas atuais — demonstrado pela revisão. A classificação por eixo não protege
+disso, porque o ramo de motivo dedicado aceita texto livre e nada verifica que a
+tal verificação exista. Acrescente uma guarda que falhe quando alguma política
+alcançável por `authenticated` tenha `qual` ou `with_check` literalmente `true`,
+com uma allowlist explícita e **hoje vazia**. Entrar nessa lista é declarar, por
+escrito, que a tabela não contém dado de cliente.
 
 - [ ] **Step 2: Rodar o teste e confirmar que passa**
 
