@@ -146,6 +146,36 @@ describe('guarda de RLS', () => {
     expect(concedidos).toEqual([]);
   });
 
+  // A guarda bidirecional acima compara EXISTÊNCIA de grant contra existência de
+  // política — nunca granularidade. `has_any_column_privilege` responde `true`
+  // tanto para um grant de uma coluna quanto para um de tabela inteira, então
+  // trocar `grant update (nome)` por `grant update` passaria despercebido por
+  // todas as outras guardas.
+  //
+  // Sem este teste, a regra "coluna a coluna" dependeria de alguém lembrar de
+  // escrever um teste específico por tabela — exatamente o modo de falha que a
+  // ADR-002 existe para eliminar. A distinção é limpa no catálogo: um grant de
+  // tabela inteira faz `has_table_privilege` responder `true`; um grant por
+  // coluna, não.
+  it('insert e update de authenticated são por coluna, nunca de tabela inteira', async () => {
+    const largos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: grant de %s de TABELA INTEIRA para authenticated',
+                       t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['INSERT','UPDATE']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('authenticated',
+                                    format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(largos).toEqual([]);
+  });
+
   // Views são o buraco mais provável deste produto. Uma view sem
   // `security_invoker` roda com os privilégios de quem a criou, ignora a RLS
   // das tabelas por baixo, e o PostgREST a expõe automaticamente. O resultado

@@ -40,7 +40,11 @@ create table public.consents (
   versao_texto  text        not null,
   texto_hash    text        not null,
   granted_at    timestamptz not null default now(),
-  revoked_at    timestamptz
+  revoked_at    timestamptz,
+  -- Revogar antes de conceder é incoerente. Sem esta checagem, um cliente grava
+  -- um consentimento que já nasce revogado numa data anterior à concessão.
+  constraint consents_revogacao_posterior
+    check (revoked_at is null or revoked_at >= granted_at)
 );
 
 create index consents_user_idx on public.consents (user_id, tipo);
@@ -94,20 +98,40 @@ revoke all on public.advisor_profiles from anon, authenticated;
 revoke all on public.consents         from anon, authenticated;
 revoke all on public.audit_log        from anon, authenticated;
 
--- Update coluna a coluna: `status` e `prazo_padrao_dias` são decisões da
--- facilitadora, não do advisor sobre si mesmo.
-grant select                              on public.advisor_profiles to authenticated;
-grant update (nome_publico, tecnicas, bio) on public.advisor_profiles to authenticated;
-grant select, insert, update, delete      on public.advisor_profiles to service_role;
+-- Update coluna a coluna. `status`, `prazo_padrao_dias` e `tecnicas` são
+-- decisões da facilitadora, não do advisor sobre si mesmo: ela seleciona os
+-- advisors e a certificação está no backlog. Deixar `tecnicas` autodeclarável
+-- seria incoerente com proteger `status`, e vira problema concreto no momento
+-- em que a tela de atribuição filtrar advisors por técnica.
+grant select                    on public.advisor_profiles to authenticated;
+grant update (nome_publico, bio) on public.advisor_profiles to authenticated;
+grant select, insert, update, delete on public.advisor_profiles to service_role;
 
+-- Insert coluna a coluna. Com grant de tabela inteira o cliente escolhe o
+-- próprio `granted_at` e já nasce com `revoked_at` preenchido — a revogação
+-- deixaria de ser um ato registrado e passaria a ser um campo do formulário.
+-- `id` e os carimbos de tempo vêm de `default`, nunca do corpo da requisição.
+--
 -- Sem update nem delete para authenticated: consentimento é histórico
 -- append-only do ponto de vista do cliente. Revogar é responsabilidade de
 -- service_role, que preenche revoked_at sem apagar a linha.
-grant select, insert                 on public.consents         to authenticated;
-grant select, insert, update, delete on public.consents         to service_role;
+grant select                                        on public.consents to authenticated;
+grant insert (user_id, tipo, versao_texto, texto_hash) on public.consents to authenticated;
+grant select, insert, update, delete                on public.consents to service_role;
 
 -- Só select: o log é append-only e escrito exclusivamente por service_role.
 -- O grant de select existe porque a admin é um usuário `authenticated`, e é a
 -- política `audit_log_le_admin` que a distingue dos demais.
 grant select                         on public.audit_log        to authenticated;
 grant insert, select                 on public.audit_log        to service_role;
+
+-- O `revoke all` acima só atinge anon e authenticated. `service_role` mantém do
+-- bootstrap do Supabase o ACL `arDxtm`, e `D` é TRUNCATE: recusar `delete` e
+-- permitir `truncate` é uma porta trancada com a janela aberta ao lado.
+--
+-- Só o audit_log recebe este tratamento, e a razão é específica: nas outras
+-- tabelas o service_role legitimamente apaga dados (a exclusão de organização
+-- da Fase 4). Aqui não. O log de auditoria precisa resistir ao próprio servidor
+-- da plataforma — é o que impede que um operador, ou um servidor comprometido,
+-- apague o rastro do que fez. Um log que o atacante pode zerar não é auditoria.
+revoke truncate on public.audit_log from service_role;

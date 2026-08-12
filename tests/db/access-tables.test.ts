@@ -38,8 +38,10 @@ describe('advisor_profiles, consents e audit_log', () => {
   });
 
   // Regressão intencional: `status` e `prazo_padrao_dias` são decisão da
-  // facilitadora sobre o advisor, não do advisor sobre si mesmo. O grant de
-  // update de advisor_profiles concede apenas (nome_publico, tecnicas, bio).
+  // facilitadora sobre o advisor, não do advisor sobre si mesmo. `tecnicas`
+  // também: autodeclarar técnica seria incoerente com proteger status, e vira
+  // problema quando a tela de atribuição filtrar advisors por técnica. O
+  // grant de update de advisor_profiles concede apenas (nome_publico, bio).
   // O advisor consegue mudar o próprio nome_publico, e é recusado ao tentar
   // mudar o próprio status ou prazo_padrao_dias.
   it('permite ao advisor mudar o próprio nome_publico, mas recusa status e prazo_padrao_dias', async () => {
@@ -86,14 +88,27 @@ describe('advisor_profiles, consents e audit_log', () => {
       }),
     ).rejects.toThrow(/permission denied|row-level security/i);
 
-    const linha = await withServiceRole(async (c) => {
-      const { rows } = await c.query<{ status: string; prazo_padrao_dias: number }>(
-        `select status, prazo_padrao_dias from public.advisor_profiles where user_id = $1`,
-        [a.id],
+    // Nota: NÃO reler via withServiceRole após o `asUser` acima para "confirmar"
+    // que os valores não mudaram — `asUser` roda tudo numa transação que é
+    // SEMPRE revertida, então essa leitura passaria mesmo que o update tivesse
+    // sido aceito (a asserção não provaria nada). O que mede a granularidade do
+    // grant de fato é o catálogo: `has_column_privilege` por coluna. `tecnicas`
+    // entra aqui também: é decisão da facilitadora, não autodeclarável.
+    const colunas = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ coluna: string; tem: boolean }>(
+        `select coluna,
+                has_column_privilege('authenticated', 'public.advisor_profiles', coluna, 'UPDATE') as tem
+           from unnest(array['nome_publico', 'bio', 'status', 'prazo_padrao_dias', 'tecnicas']) as coluna`,
       );
-      return rows[0]!;
+      return Object.fromEntries(rows.map((r) => [r.coluna, r.tem]));
     });
-    expect(linha).toEqual({ status: 'ativo', prazo_padrao_dias: 3 });
+    expect(colunas).toEqual({
+      nome_publico: true,
+      bio: true,
+      status: false,
+      prazo_padrao_dias: false,
+      tecnicas: false,
+    });
   });
 
   it('permite ao usuário registrar e ler o próprio consentimento', async () => {
@@ -144,6 +159,71 @@ describe('advisor_profiles, consents e audit_log', () => {
     });
 
     expect(privilegios).toEqual([]);
+  });
+
+  // Regressão do IMPORTANT 1 encontrado na revisão adversarial: o grant de
+  // insert em consents era de tabela inteira, e o revisor inseriu, via
+  // PostgREST autenticado, um consentimento com granted_at em 1970 e
+  // revoked_at em 1969 — nascido já revogado, com data anterior à concessão.
+  // O grant agora é por coluna: só (user_id, tipo, versao_texto, texto_hash).
+  it('consents recusa insert que tente escrever granted_at ou revoked_at', async () => {
+    const ana = await createTestUser('ana-c3@exemplo.com');
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `insert into public.consents (user_id, tipo, versao_texto, texto_hash, granted_at)
+           values ($1, 'termos_de_uso', 'v1', 'abc123', '1970-01-01T00:00:00Z')`,
+          [ana.id],
+        );
+      }),
+    ).rejects.toThrow(/permission denied/i);
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(
+          `insert into public.consents (user_id, tipo, versao_texto, texto_hash, revoked_at)
+           values ($1, 'termos_de_uso', 'v1', 'abc123', '1969-01-01T00:00:00Z')`,
+          [ana.id],
+        );
+      }),
+    ).rejects.toThrow(/permission denied/i);
+
+    // Insert legítimo, só com as 4 colunas concedidas: passa, e granted_at vem
+    // do default — nunca do corpo da requisição. Lido DENTRO da mesma sessão
+    // `asUser`, que sempre reverte a transação ao final.
+    const gravado = await asUser(ana.id, async (c) => {
+      await c.query(
+        `insert into public.consents (user_id, tipo, versao_texto, texto_hash)
+         values ($1, 'termos_de_uso', 'v1', 'abc123')`,
+        [ana.id],
+      );
+      const { rows } = await c.query<{ granted_at: Date; revoked_at: Date | null }>(
+        `select granted_at, revoked_at from public.consents where user_id = $1`,
+        [ana.id],
+      );
+      return rows[0]!;
+    });
+
+    expect(gravado.revoked_at).toBeNull();
+    expect(gravado.granted_at).toBeInstanceOf(Date);
+  });
+
+  // A check constraint é a última linha de defesa: mesmo service_role, que tem
+  // update completo em consents, não consegue gravar uma revogação anterior à
+  // concessão.
+  it('a constraint consents_revogacao_posterior recusa revoked_at anterior a granted_at', async () => {
+    const ana = await createTestUser('ana-c4@exemplo.com');
+
+    await expect(
+      withServiceRole(async (c) => {
+        await c.query(
+          `insert into public.consents (user_id, tipo, versao_texto, texto_hash, granted_at, revoked_at)
+           values ($1, 'termos_de_uso', 'v1', 'abc123', '1970-01-01T00:00:00Z', '1969-01-01T00:00:00Z')`,
+          [ana.id],
+        );
+      }),
+    ).rejects.toThrow(/consents_revogacao_posterior/);
   });
 
   it('não expõe o log de auditoria a usuário comum', async () => {
