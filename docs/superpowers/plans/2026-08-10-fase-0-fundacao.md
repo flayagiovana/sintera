@@ -1157,8 +1157,15 @@ Acrescentar a `tests/db/rls-enabled.test.ts`:
         }
 
         for (const comando of COMANDOS) {
+          // `has_any_column_privilege` só reconhece SELECT, INSERT, UPDATE e
+          // REFERENCES — DELETE não existe como privilégio de coluna no
+          // Postgres e a função lança "unrecognized privilege type" se
+          // perguntada sobre ele. Para DELETE, a pergunta correta é sempre
+          // de tabela inteira.
           const { rows } = await c.query<{ tem: boolean }>(
-            `select has_any_column_privilege('authenticated', $1::regclass, $2) as tem`,
+            comando === 'DELETE'
+              ? `select has_table_privilege('authenticated', $1::regclass, $2) as tem`
+              : `select has_any_column_privilege('authenticated', $1::regclass, $2) as tem`,
             [`public.${nome}`, comando],
           );
           const temGrant = rows[0]!.tem;
@@ -1188,6 +1195,30 @@ Acrescentar a `tests/db/rls-enabled.test.ts`:
           where t.schemaname = 'public'
             and t.tablename not like 'supabase_%'
             and has_table_privilege('anon', format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(concedidos).toEqual([]);
+  });
+
+  // TRUNCATE, REFERENCES e TRIGGER ficam à parte dos quatro comandos DML porque
+  // NENHUMA política jamais os restringe: **RLS não se aplica a TRUNCATE** —
+  // quem o possui apaga a tabela inteira, de todos os inquilinos, numa única
+  // instrução — e REFERENCES/TRIGGER são privilégios de esquema, não de linha.
+  // Para esses três, a única barreira é não conceder. A guarda bidirecional
+  // acima cobre `authenticated` apenas nos quatro DML; sem este teste, uma
+  // migration futura devolveria TRUNCATE a `authenticated` sem ninguém notar.
+  it('authenticated não tem TRUNCATE, REFERENCES nem TRIGGER em nenhuma tabela', async () => {
+    const concedidos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: authenticated tem %s', t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['TRUNCATE','REFERENCES','TRIGGER']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('authenticated', format('public.%I', t.tablename), p.comando)
           order by 1`,
       );
       return rows.map((r) => r.item);
@@ -1228,7 +1259,9 @@ Aplicar: `npm run db:reset`
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm run test -- tests/db/users.test.ts`
-Expected: PASS — 7 testes
+Expected: PASS — 10 testes (7 do desenho original + 3 acrescentados pela rodada de
+correção: regressão do grant por coluna, oráculo de slug fechado, e a invariante
+de que nenhum cliente escreve vínculos)
 
 Se o teste "impede o usuário de alterar o próprio papel" falhar com o papel virando `admin`, a cláusula `with check` da política de update está errada — revise-a antes de seguir.
 
@@ -3279,7 +3312,16 @@ Rodar esta lista antes de declarar a fase concluída. Cada item aponta o comando
 - [ ] **CI roda lint, typecheck e testes; falha bloqueia publicação** — Tarefa 9, Step 4.
 - [ ] **Papel de plataforma não é escalável pelo cliente** — `npm run test -- tests/db/users.test.ts`
 
-**Contagem esperada de testes ao final:** 4 (env) + 2 (guarda RLS) + 7 (users) + 6 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos) = **35 testes**.
+**Contagem esperada de testes ao final:** 4 (env) + 6 (guardas de catálogo) +
+10 (users) + 6 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos)
+= **42 testes**.
+
+A guarda de catálogo cresceu de 2 para 6 durante a Tarefa 3, e é o número que mais
+importa aqui: além de "toda tabela tem RLS" e "toda tabela tem política", ela agora
+verifica a correspondência bidirecional entre grant e política, a ausência total de
+privilégio para `anon`, a ausência de TRUNCATE/REFERENCES/TRIGGER para
+`authenticated`, e `security_invoker` em toda view. Cada tabela criada daqui em
+diante é verificada por essas seis sem que ninguém precise lembrar.
 
 ---
 
