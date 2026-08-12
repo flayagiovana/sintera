@@ -12,7 +12,7 @@ describe('guarda de RLS', () => {
            from pg_class cls
            join pg_namespace ns on ns.oid = cls.relnamespace
           where ns.nspname = 'public'
-            and cls.relkind = 'r'
+            and cls.relkind in ('r', 'p')
             and cls.relname not like 'supabase_%'
             and cls.relrowsecurity = false
           order by cls.relname`,
