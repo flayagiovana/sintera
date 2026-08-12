@@ -107,7 +107,7 @@ describe('users e org_members', () => {
           [ana.id],
         );
       }),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/permission denied|row-level security/i);
 
     const papel = await withServiceRole(async (c) => {
       const { rows } = await c.query<{ papel_plataforma: string }>(
@@ -183,5 +183,69 @@ describe('users e org_members', () => {
     });
 
     expect(privilegios).toEqual([]);
+  });
+
+  // Regressão do Critical 1 do code review: `with check (true)` mais um grant
+  // de tabela inteira permitiam ao owner reescrever QUALQUER coluna via
+  // update — inclusive `status`, reativando uma organização suspensa. O
+  // grant por coluna deve deixar `nome` editável e `status` intocável.
+  it('permite ao owner editar o nome da própria organização, mas não reativar o status', async () => {
+    const ana = await createTestUser('ana6@exemplo.com', { nome: 'Ana' });
+    const orgA = await criarOrg('Empresa A', 'empresa-a6');
+    await vincular(orgA, ana.id, 'owner');
+    await withServiceRole(async (c) => {
+      await c.query(`update public.organizations set status = 'suspensa' where id = $1`, [
+        orgA,
+      ]);
+    });
+
+    await expect(
+      asUser(ana.id, async (c) => {
+        await c.query(`update public.organizations set status = 'ativa' where id = $1`, [orgA]);
+      }),
+    ).rejects.toThrow(/permission denied|row-level security/i);
+
+    // `asUser` roda tudo numa transação sempre revertida (ver tests/helpers/db.ts),
+    // então a linha só pode ser observada DENTRO da mesma sessão, antes do
+    // rollback — não por uma consulta separada via withServiceRole depois.
+    const linha = await asUser(ana.id, async (c) => {
+      await c.query(`update public.organizations set nome = 'Empresa A Renomeada' where id = $1`, [
+        orgA,
+      ]);
+      const { rows } = await c.query<{ nome: string; status: string }>(
+        `select nome, status from public.organizations where id = $1`,
+        [orgA],
+      );
+      return rows[0]!;
+    });
+
+    expect(linha).toEqual({ nome: 'Empresa A Renomeada', status: 'suspensa' });
+  });
+
+  // Regressão do oráculo de enumeração: `slug` é UNIQUE, então um `with check
+  // (true)` sobre update de tabela inteira permitiria descobrir o slug de
+  // outra empresa por tentativa e erro (erro de duplicidade = o slug existe).
+  // Com o grant por coluna, a escrita é recusada antes mesmo de a checagem de
+  // unicidade rodar — o mesmo erro apareceria exista ou não o slug alvo.
+  it('impede o owner de sobrescrever o slug da própria organização, sem revelar se o slug alvo existe', async () => {
+    const ana = await createTestUser('ana7@exemplo.com', { nome: 'Ana' });
+    const orgA = await criarOrg('Empresa A', 'empresa-a7');
+    await criarOrg('Empresa B', 'empresa-b7');
+    await vincular(orgA, ana.id, 'owner');
+
+    let erro: Error | undefined;
+    try {
+      await asUser(ana.id, async (c) => {
+        await c.query(`update public.organizations set slug = $1 where id = $2`, [
+          'empresa-b7',
+          orgA,
+        ]);
+      });
+    } catch (e) {
+      erro = e as Error;
+    }
+
+    expect(erro?.message).toMatch(/permission denied|row-level security/i);
+    expect(erro?.message).not.toMatch(/duplicate key|unique constraint/i);
   });
 });

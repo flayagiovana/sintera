@@ -43,33 +43,106 @@ describe('guarda de RLS', () => {
     expect(semPolitica).toEqual([]);
   });
 
-  it('todo comando com política tem grant correspondente para authenticated', async () => {
-    const lacunas = await withServiceRole(async (c) => {
-      const { rows } = await c.query<{ tablename: string; cmd: string }>(
-        `select distinct tablename, cmd
-           from pg_policies
-          where schemaname = 'public'
-          order by tablename, cmd`,
+  // Guarda bidirecional. Um sentido: política sem grant é uma promessa que o
+  // Postgres nega antes de consultá-la. O outro sentido, mais perigoso: grant
+  // sem política é acesso concedido que nenhuma regra restringe.
+  //
+  // `has_any_column_privilege` em vez de `has_table_privilege` porque
+  // concedemos update coluna a coluna — o segundo devolve false nesse caso.
+  it('grants e políticas estão em correspondência exata para authenticated', async () => {
+    const problemas = await withServiceRole(async (c) => {
+      const { rows: tabelas } = await c.query<{ nome: string }>(
+        `select tablename as nome from pg_tables
+          where schemaname = 'public' and tablename not like 'supabase_%'
+          order by 1`,
       );
 
-      const faltando: string[] = [];
-      for (const { tablename, cmd } of rows) {
-        const comandos =
-          cmd === 'ALL' ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] : [cmd];
+      const { rows: politicas } = await c.query<{ nome: string; cmd: string }>(
+        `select distinct tablename as nome, cmd from pg_policies
+          where schemaname = 'public'
+            and (roles::text[] && array['public','authenticated'])`,
+      );
 
-        for (const comando of comandos) {
-          const { rows: priv } = await c.query<{ ok: boolean }>(
-            `select has_table_privilege('authenticated', $1::regclass, $2) as ok`,
-            [`public.${tablename}`, comando],
+      const achados: string[] = [];
+      const COMANDOS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const;
+
+      for (const { nome } of tabelas) {
+        const declarados = new Set<string>();
+        for (const p of politicas.filter((p) => p.nome === nome)) {
+          if (p.cmd === 'ALL') COMANDOS.forEach((cm) => declarados.add(cm));
+          else declarados.add(p.cmd);
+        }
+
+        for (const comando of COMANDOS) {
+          // `has_any_column_privilege` só reconhece SELECT, INSERT, UPDATE e
+          // REFERENCES — DELETE não existe como privilégio de coluna no
+          // Postgres e a função lança "unrecognized privilege type" se
+          // perguntada sobre ele. Para DELETE, a pergunta correta é sempre
+          // de tabela inteira.
+          const { rows } = await c.query<{ tem: boolean }>(
+            comando === 'DELETE'
+              ? `select has_table_privilege('authenticated', $1::regclass, $2) as tem`
+              : `select has_any_column_privilege('authenticated', $1::regclass, $2) as tem`,
+            [`public.${nome}`, comando],
           );
-          if (!priv[0]?.ok) {
-            faltando.push(`authenticated não tem ${comando} em ${tablename}`);
+          const temGrant = rows[0]!.tem;
+          const temPolitica = declarados.has(comando);
+
+          if (temPolitica && !temGrant) {
+            achados.push(`${nome}: política de ${comando} sem grant`);
+          }
+          if (temGrant && !temPolitica) {
+            achados.push(`${nome}: grant de ${comando} sem política`);
           }
         }
       }
-      return faltando;
+      return achados;
     });
 
-    expect(lacunas).toEqual([]);
+    expect(problemas).toEqual([]);
+  });
+
+  it('anon não tem privilégio algum em nenhuma tabela', async () => {
+    const concedidos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: anon tem %s', t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE',
+                             'REFERENCES','TRIGGER']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('anon', format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(concedidos).toEqual([]);
+  });
+
+  // Views são o buraco mais provável deste produto. Uma view sem
+  // `security_invoker` roda com os privilégios de quem a criou, ignora a RLS
+  // das tabelas por baixo, e o PostgREST a expõe automaticamente. O resultado
+  // é uma consulta que devolve as linhas de todos os inquilinos — com a suíte
+  // de testes inteira verde, porque nenhuma outra guarda olha para views.
+  it('toda view em public roda com os privilégios de quem consulta', async () => {
+    const inseguras = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ nome: string }>(
+        `select c.relname as nome
+           from pg_class c
+           join pg_namespace n on n.oid = c.relnamespace
+          where n.nspname = 'public'
+            and c.relkind in ('v', 'm')
+            and coalesce(
+                  (select option_value from pg_options_to_table(c.reloptions)
+                    where option_name = 'security_invoker'),
+                  'false'
+                ) <> 'true'
+          order by 1`,
+      );
+      return rows.map((r) => r.nome);
+    });
+
+    expect(inseguras).toEqual([]);
   });
 });
