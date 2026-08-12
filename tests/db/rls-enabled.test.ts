@@ -120,6 +120,32 @@ describe('guarda de RLS', () => {
     expect(concedidos).toEqual([]);
   });
 
+  // A guarda bidirecional acima só compara SELECT, INSERT, UPDATE e DELETE
+  // contra políticas — porque só esses quatro comandos são o que uma política
+  // de RLS pode restringir. TRUNCATE, REFERENCES e TRIGGER não são: a RLS não
+  // filtra TRUNCATE (quem o possui apaga a tabela inteira, de todos os
+  // inquilinos, numa única instrução, sem nenhuma política ser avaliada), e
+  // REFERENCES/TRIGGER dizem respeito a alterar o esquema, não a linhas.
+  // Nenhuma política jamais vai "cobrir" esses três — a única postura segura
+  // é authenticated não ter o privilégio, ponto. Por isso são verificados à
+  // parte, e não pela correspondência grant/política de cima.
+  it('authenticated não tem TRUNCATE, REFERENCES nem TRIGGER em nenhuma tabela', async () => {
+    const concedidos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: authenticated tem %s', t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['TRUNCATE','REFERENCES','TRIGGER']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('authenticated', format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(concedidos).toEqual([]);
+  });
+
   // Views são o buraco mais provável deste produto. Uma view sem
   // `security_invoker` roda com os privilégios de quem a criou, ignora a RLS
   // das tabelas por baixo, e o PostgREST a expõe automaticamente. O resultado
