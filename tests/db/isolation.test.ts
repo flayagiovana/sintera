@@ -262,6 +262,42 @@ describe('isolamento entre organizações', () => {
     expect(total).toBe(0);
   });
 
+  // Segunda revisão adversarial, IMPORTANT — "o advisor não tem eixo de
+  // varredura". `org_id` não diz nada sobre o advisor (ele não pertence a
+  // organização alguma) e `user_id` não o alcança pelo nome da coluna — as
+  // duas varreduras genéricas acima nunca examinam o papel que a regra
+  // "advisor nunca acessa a organização" (docs/SECURITY_PRIVACY.md) protege.
+  // Este teste varre TODAS as tabelas dos dois eixos e afirma que um advisor,
+  // sem atribuição alguma (Fatia Vertical 2 ainda não existe), não enxerga
+  // linha nenhuma — nem de organização, nem de outra pessoa.
+  it('advisor não vê linha alguma em nenhuma tabela dos dois eixos de isolamento', async () => {
+    const advisorSolitario = await createTestUser('advisor-eixo@exemplo.com');
+    await withServiceRole(async (c) => {
+      await c.query(`update public.users set papel_plataforma = 'advisor' where id = $1`, [
+        advisorSolitario.id,
+      ]);
+    });
+
+    const tabelas = await withServiceRole(async (c) => {
+      const comOrgId = await tabelasComOrgId(c);
+      const comUserId = await tabelasComUserId(c);
+      return [...new Set([...comOrgId, ...comUserId])];
+    });
+
+    const vistos: string[] = [];
+    for (const tabela of tabelas) {
+      const n = await asUser(advisorSolitario.id, async (c) => {
+        const { rows } = await c.query<{ n: string }>(
+          `select count(*)::text as n from public."${tabela}"`,
+        );
+        return Number(rows[0]!.n);
+      });
+      if (n > 0) vistos.push(`${tabela}: ${n} linha(s)`);
+    }
+
+    expect(vistos).toEqual([]);
+  });
+
   // Assimetria conhecida, deliberadamente não corrigida agora.
   // `organizations_le_das_proprias` tem ramo `is_admin()`; `org_members_le_da_propria_org`
   // não. A facilitadora enxerga toda organização e NENHUM membro delas. Não é
@@ -279,13 +315,17 @@ describe('isolamento entre organizações', () => {
       ]);
     });
 
+    // Contagem RELATIVA, não absoluta (Correção d, segunda revisão
+    // adversarial). Um `toBe(2)` sobre o total da tabela só é verde pela
+    // ordem de execução: outros testes deste arquivo criam organizações sem
+    // limpar, e `--sequence.shuffle.tests` embaralha essa ordem. Afirmamos
+    // que as DUAS organizações do cenário estão entre as visíveis ao admin,
+    // não quantas existem no total.
     const orgsVisiveis = await asUser(admin.id, async (c) => {
-      const { rows } = await c.query<{ n: string }>(
-        `select count(*)::text as n from public.organizations`,
-      );
-      return Number(rows[0]!.n);
+      const { rows } = await c.query<{ id: string }>(`select id from public.organizations`);
+      return rows.map((r) => r.id);
     });
-    expect(orgsVisiveis).toBe(2);
+    expect(orgsVisiveis).toEqual(expect.arrayContaining([cenario.orgAId, cenario.orgBId]));
 
     const membrosVisiveis = await asUser(admin.id, async (c) => {
       const { rows } = await c.query<{ n: string }>(
@@ -427,6 +467,21 @@ describe('isolamento entre organizações', () => {
       return orgD.rows[0]!.id;
     });
 
+    // Correção (b), segunda revisão adversarial: o raciocínio do teste só vale
+    // se Carla ENXERGA a org D antes de tentar escrever nela. Sem esta
+    // afirmação, se o ramo que a torna visível desaparecer um dia da política
+    // de SELECT, este teste degrada para o caso duplamente bloqueado (ver
+    // comentário acima) e continua verde para sempre, sem nunca voltar a
+    // exercitar a cláusula `using` do UPDATE.
+    const orgDVisivel = await asUser(carla.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.organizations where id = $1`,
+        [orgDId],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(orgDVisivel).toBe(1);
+
     const resultado = await asUser(carla.id, async (c) => {
       return c.query(`update public.organizations set nome = 'hackeado' where id = $1`, [orgDId]);
     });
@@ -454,6 +509,18 @@ describe('isolamento entre organizações', () => {
     // Admin enxerga a linha de Bruno (ramo is_admin() da política de SELECT de
     // users), mas a política de UPDATE não tem ramo is_admin() — só o próprio
     // usuário edita o próprio nome.
+    //
+    // Correção (b): afirmar a pré-condição antes do UPDATE. Ver o comentário
+    // equivalente no teste de organizations, acima.
+    const brunoVisivel = await asUser(admin.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.users where id = $1`,
+        [cenario.brunoId],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(brunoVisivel).toBe(1);
+
     const resultado = await asUser(admin.id, async (c) => {
       return c.query(`update public.users set nome = 'hackeado' where id = $1`, [
         cenario.brunoId,
@@ -482,6 +549,17 @@ describe('isolamento entre organizações', () => {
     // Mesmo raciocínio: admin enxerga o perfil de Bruno (ramo is_admin() do
     // SELECT de advisor_profiles), mas a política de UPDATE exige
     // user_id = auth.uid() sem exceção para admin.
+    //
+    // Correção (b): afirmar a pré-condição antes do UPDATE.
+    const perfilVisivel = await asUser(admin.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.advisor_profiles where user_id = $1`,
+        [cenario.brunoId],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(perfilVisivel).toBe(1);
+
     const resultado = await asUser(admin.id, async (c) => {
       return c.query(
         `update public.advisor_profiles set nome_publico = 'hackeado' where user_id = $1`,
@@ -499,5 +577,163 @@ describe('isolamento entre organizações', () => {
       return rows[0]!.nome_publico;
     });
     expect(nomePublico).toBe('Perfil de Bruno');
+  });
+
+  // --------------------------------------------------------------------
+  // Escrita cruzada SEM WHERE — CRITICAL da segunda revisão adversarial.
+  //
+  // Os três testes acima usam `where id = $1` / `where user_id = $1`. Ver a
+  // constraint global: no PostgreSQL, um UPDATE só exige privilégio de
+  // leitura quando REFERENCIA colunas — num `where`, num `returning`, do
+  // lado direito de uma atribuição. Sem isso, a política de SELECT NUNCA é
+  // avaliada, e a cláusula `using` do UPDATE passa a ser a ÚNICA porta. Os
+  // três testes com `where`, portanto, medem a política de SELECT, não a de
+  // UPDATE — provado pelo revisor: `advisor_profiles_atualiza_proprio`
+  // quebrada para `using (user_id = auth.uid() or (select
+  // public.platform_role()) = 'owner')` — chaveando no ATRIBUTO do ator em
+  // vez da POSSE da linha — deixa a suíte inteira verde, enquanto uma
+  // empresária comum (papel_plataforma = 'owner', o padrão de todo cliente
+  // real) reescreve nome_publico e bio de TODO advisor com um único
+  // `update ... set ...` sem `where`.
+  //
+  // ARMADILHA DESCOBERTA AO ESCREVER ESTE TESTE, registrada aqui porque é
+  // fácil repeti-la: uma primeira versão usou `returning id` para capturar
+  // exatamente quais linhas o UPDATE tocou. Isso está ERRADO — `returning`
+  // REFERENCIA a coluna devolvida, e por isso, pela mesma regra do
+  // PostgreSQL citada acima, reintroduz a avaliação da política de SELECT
+  // exatamente como um `where` faria. Verificado em `psql`: com a política
+  // quebrada (usando `or platform_role() = 'owner'`), `update ... returning
+  // user_id` devolvia SÓ a própria linha (a política de SELECT escondia as
+  // demais do resultado), enquanto o `update` SEM `returning` e SEM `where`
+  // — a forma que este teste realmente precisa — tocava as 4 linhas da
+  // tabela. Um teste com `returning` teria ficado verde com a política
+  // quebrada: o mesmo tipo de falso-negativo que esta rodada existe para
+  // eliminar. Por isso os três testes abaixo usam UPDATE cru — nenhum
+  // `where`, nenhum `returning`, nenhuma coluna do lado direito de um SET —
+  // e leem o resultado por duas vias: `rowCount` (contagem exata das linhas
+  // tocadas pela instrução) e uma segunda consulta, dentro da MESMA
+  // transação, com `reset role` de volta a `postgres` (superusuário, ignora
+  // RLS) para ler o valor real da linha alheia. `reset role` é necessário —
+  // e não uma leitura separada por `service_role` numa conexão nova — porque
+  // `asUser` sempre reverte a transação no `finally` (ver o comentário em
+  // tests/db/users.test.ts): uma consulta por uma conexão externa, feita
+  // DEPOIS do `asUser` retornar, encontraria sempre o estado original,
+  // tenha a política funcionado ou não, e a confirmação seria vazia por
+  // construção. Ler dentro da mesma transação, antes do rollback, é a única
+  // forma de observar o que o UPDATE realmente tocou.
+  //
+  // Cada teste abaixo usa um ator com papel_plataforma = 'owner' — o cliente
+  // comum, não um admin. Dois dos três testes acima usam ator admin, e
+  // qualquer quebra cujo ramo permissivo exclua admins seria invisível para
+  // eles; aqui o ator é exatamente quem a plataforma tem aos milhares.
+  // --------------------------------------------------------------------
+
+  it('organizations: sem WHERE, o UPDATE afeta só a própria linha (organizations.nome)', async () => {
+    const elias = await createTestUser('elias-semwhere@exemplo.com', { nome: 'Elias' });
+    const fernanda = await createTestUser('fernanda-semwhere@exemplo.com', { nome: 'Fernanda' });
+
+    const { orgEliasId, orgFernandaId } = await withServiceRole(async (c) => {
+      const e = await c.query<{ id: string }>(
+        `insert into public.organizations (nome, slug) values ('Org Elias', 'org-elias-semwhere') returning id`,
+      );
+      const f = await c.query<{ id: string }>(
+        `insert into public.organizations (nome, slug) values ('Org Fernanda', 'org-fernanda-semwhere') returning id`,
+      );
+      await c.query(
+        `insert into public.org_members (org_id, user_id, papel)
+         values ($1, $2, 'owner'), ($3, $4, 'owner')`,
+        [e.rows[0]!.id, elias.id, f.rows[0]!.id, fernanda.id],
+      );
+      return { orgEliasId: e.rows[0]!.id, orgFernandaId: f.rows[0]!.id };
+    });
+
+    // Correção (b): pré-condição — Elias enxerga a própria organização.
+    const visivel = await asUser(elias.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.organizations where id = $1`,
+        [orgEliasId],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(visivel).toBe(1);
+
+    const { rowCount, nomeFernanda } = await asUser(elias.id, async (c) => {
+      // Nenhum `where`, nenhum `returning`: só a cláusula `using` do UPDATE
+      // decide quais linhas são candidatas.
+      const upd = await c.query(`update public.organizations set nome = 'sequestrado'`);
+      // `reset role` volta ao papel de login da conexão (postgres,
+      // superusuário) DENTRO da mesma transação — a única forma de observar
+      // o valor real antes do rollback obrigatório do `asUser`.
+      await c.query('reset role');
+      const { rows } = await c.query<{ nome: string }>(
+        `select nome from public.organizations where id = $1`,
+        [orgFernandaId],
+      );
+      return { rowCount: upd.rowCount, nomeFernanda: rows[0]!.nome };
+    });
+
+    expect(rowCount).toBe(1);
+    expect(nomeFernanda).toBe('Org Fernanda');
+  });
+
+  it('users: sem WHERE, o UPDATE afeta só a própria linha (users.nome)', async () => {
+    const gabriel = await createTestUser('gabriel-semwhere@exemplo.com', { nome: 'Gabriel' });
+    const helena = await createTestUser('helena-semwhere@exemplo.com', { nome: 'Helena' });
+
+    const visivel = await asUser(gabriel.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.users where id = $1`,
+        [gabriel.id],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(visivel).toBe(1);
+
+    const { rowCount, nomeHelena } = await asUser(gabriel.id, async (c) => {
+      const upd = await c.query(`update public.users set nome = 'sequestrado'`);
+      await c.query('reset role');
+      const { rows } = await c.query<{ nome: string }>(`select nome from public.users where id = $1`, [
+        helena.id,
+      ]);
+      return { rowCount: upd.rowCount, nomeHelena: rows[0]!.nome };
+    });
+
+    expect(rowCount).toBe(1);
+    expect(nomeHelena).toBe('Helena');
+  });
+
+  it('advisor_profiles: sem WHERE, o UPDATE afeta só a própria linha (nome_publico, bio)', async () => {
+    const joana = await createTestUser('joana-semwhere@exemplo.com', { nome: 'Joana' });
+    const karla = await createTestUser('karla-semwhere@exemplo.com', { nome: 'Karla' });
+
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.advisor_profiles (user_id, nome_publico)
+         values ($1, 'Perfil de Joana'), ($2, 'Perfil de Karla')`,
+        [joana.id, karla.id],
+      );
+    });
+
+    const visivel = await asUser(joana.id, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.advisor_profiles where user_id = $1`,
+        [joana.id],
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(visivel).toBe(1);
+
+    const { rowCount, nomePublicoKarla } = await asUser(joana.id, async (c) => {
+      const upd = await c.query(`update public.advisor_profiles set nome_publico = 'sequestrado'`);
+      await c.query('reset role');
+      const { rows } = await c.query<{ nome_publico: string }>(
+        `select nome_publico from public.advisor_profiles where user_id = $1`,
+        [karla.id],
+      );
+      return { rowCount: upd.rowCount, nomePublicoKarla: rows[0]!.nome_publico };
+    });
+
+    expect(rowCount).toBe(1);
+    expect(nomePublicoKarla).toBe('Perfil de Karla');
   });
 });

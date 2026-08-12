@@ -171,11 +171,18 @@ create policy organizations_le_das_proprias
 -- organização do próprio usuário. NUNCA use `with check (true)` aqui — ela
 -- deixaria toda coluna presente e futura da tabela editável pelo cliente.
 -- Quais COLUNAS podem mudar é decidido pelo grant por coluna, mais abaixo.
-create policy organizations_atualiza_owner_ou_admin
+--
+-- SEM ramo `is_admin()`, deliberadamente. `SECURITY_PRIVACY.md` define o papel
+-- admin como "operação da plataforma; gates de aprovação; **sem edição de
+-- conteúdo do cliente**" — e `organizations.nome` é conteúdo do cliente. Um ramo
+-- de admin aqui deixaria a facilitadora renomear a empresa de qualquer cliente,
+-- contradizendo o próprio documento. Nada consome essa escrita: a criação de
+-- organização (Tarefa 7) roda por `service_role`. Permissão sem consumidor é
+-- superfície de graça.
+create policy organizations_atualiza_owner
   on public.organizations for update
   using (
-    (select public.is_admin())
-    or exists (
+    exists (
       select 1 from public.org_members m
        where m.org_id = organizations.id
          and m.user_id = auth.uid()
@@ -183,8 +190,7 @@ create policy organizations_atualiza_owner_ou_admin
     )
   )
   with check (
-    (select public.is_admin())
-    or exists (
+    exists (
       select 1 from public.org_members m
        where m.org_id = organizations.id
          and m.user_id = auth.uid()

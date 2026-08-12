@@ -201,4 +201,43 @@ describe('guarda de RLS', () => {
 
     expect(inseguras).toEqual([]);
   });
+
+  // Oitava guarda — segunda revisão adversarial. O revisor criou uma tabela
+  // com `select using (true)` e `update using (true) with check (true)`,
+  // grants a `authenticated`, e as sete guardas acima passaram todas: RLS
+  // habilitada (sim), tem política (sim), grant/política em correspondência
+  // (sim, ambos existem), anon sem privilégio (sim), sem TRUNCATE/REFERENCES/
+  // TRIGGER (sim), update por coluna — não se aplica, é SELECT — e não é
+  // view. O único sinal foi a classificação manual em
+  // tests/db/isolation.test.ts, cujo ramo de motivo dedicado aceita texto
+  // livre: nada ali verifica que a "verificação dedicada" declarada de fato
+  // exista. Esta guarda fecha essa lacuna no catálogo, não na classificação.
+  //
+  // Allowlist deliberadamente vazia. Entrar nela é declarar por escrito que a
+  // tabela não contém dado de cliente algum — nenhuma tabela do schema atual
+  // se qualifica.
+  it('nenhuma política alcançável por authenticated é literalmente "true", fora da allowlist', async () => {
+    const ALLOWLIST_POLITICA_PERMISSIVA: string[] = [];
+
+    const achados = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{
+        tablename: string;
+        policyname: string;
+        qual: string | null;
+        with_check: string | null;
+      }>(
+        `select tablename, policyname, qual, with_check
+           from pg_policies
+          where schemaname = 'public'
+            and (roles::text[] && array['public', 'authenticated'])
+            and (qual = 'true' or with_check = 'true')
+          order by tablename, policyname`,
+      );
+      return rows
+        .filter((r) => !ALLOWLIST_POLITICA_PERMISSIVA.includes(r.policyname))
+        .map((r) => `${r.tablename}.${r.policyname}`);
+    });
+
+    expect(achados).toEqual([]);
+  });
 });
