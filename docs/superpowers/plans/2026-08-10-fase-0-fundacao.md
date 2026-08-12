@@ -18,6 +18,7 @@ Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada 
 - **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration **primeiro revoga** (`revoke all ... from anon, authenticated`) e depois concede o mínimo que suas próprias políticas exigem. O revoke não é cerimônia: o bootstrap do Supabase concede `TRUNCATE` por padrão, e **RLS não se aplica a TRUNCATE** — quem o possui apaga a tabela inteira, de todos os inquilinos, numa instrução.
 - **`insert` e `update` para `authenticated` são concedidos coluna a coluna, nunca por tabela.** Grant de tabela inteira deixa o cliente escrever qualquer coluna que a política não fixe explicitamente — inclusive colunas que **ainda não existem**. Uma coluna acrescentada amanhã nasce escrevível pelo cliente, sem ninguém decidir isso. `with check (true)` é proibido: ele não restringe nada. Vale igualmente para `insert`: `id`, carimbos de tempo e campos de estado devem vir de `default` ou do servidor, nunca do corpo da requisição. Há uma guarda de catálogo que falha se algum grant de `insert` ou `update` a `authenticated` for de tabela inteira. **Se essa guarda incomodar, a resposta é enumerar as colunas, não remover a guarda.**
 - **`anon` não recebe nada, e há um teste que prova isso.** `service_role` recebe DML completo.
+- **Escrita recusada pela RLS não lança exceção — ela afeta zero linhas.** Um `update` ou `delete` cuja cláusula `using` não admite a linha devolve `UPDATE 0`, silenciosamente. Só a *permissão de tabela* ausente e o `with check` violado é que lançam erro. Consequência prática: `rejects.toThrow(...)` é o instrumento **errado** para testar escrita cruzada entre organizações — escrito assim, o teste falha com a política correta e passa com a política quebrada, que é o pior comportamento possível. **Para escrita cruzada, afirme `rowCount === 0`**, e confirme por leitura via `service_role` que o dado não mudou. Isto vale para toda tabela em que `authenticated` tenha grant de `update`.
 - **Toda view em `public` precisa de `security_invoker = true`.** Sem isso ela roda com os privilégios de quem a criou, ignora a RLS das tabelas por baixo, e o PostgREST a expõe — devolvendo linhas de todos os inquilinos com a suíte de testes verde. Há um teste que falha se alguma view escapar.
 - **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
 - **Nenhum segredo pode chegar ao navegador.** Somente variáveis com prefixo `NEXT_PUBLIC_` são expostas. `scripts/check-bundle-secrets.mjs` varre o build e falha se um valor secreto aparecer.
@@ -532,7 +533,11 @@ describe('guarda de RLS', () => {
            from pg_class cls
            join pg_namespace ns on ns.oid = cls.relnamespace
           where ns.nspname = 'public'
-            and cls.relkind = 'r'
+            -- 'p' além de 'r': tabela particionada também é tabela, e as outras
+            -- guardas deste arquivo usam pg_tables, que inclui 'p'. Filtrar só
+            -- 'r' aqui deixaria uma partição escapar justamente da guarda mais
+            -- básica — "toda tabela tem RLS" — enquanto as demais a cobram.
+            and cls.relkind in ('r', 'p')
             and cls.relname not like 'supabase_%'
             and cls.relrowsecurity = false
           order by cls.relname`,
@@ -1850,10 +1855,61 @@ describe('isolamento entre organizações', () => {
 });
 ```
 
+- [ ] **Step 1b: O segundo eixo de isolamento e a escrita cruzada**
+
+A revisão adversarial mostrou que a varredura acima, sozinha, deixa buracos que a
+deixam verde diante de vazamento real. Três acréscimos obrigatórios.
+
+**(a) Varredura pelo eixo `user_id`.** `consents`, `advisor_profiles` e `users` não
+têm `org_id` — são chaveadas por pessoa. Hoje `consents` não é guardada por teste
+algum: quebrar `consents_le_proprio_ou_admin` para `using (true)` deixa a suíte
+inteira verde, e todo usuário autenticado passa a ler o histórico de consentimento
+de todo mundo. Espelhe a varredura de `org_id` para `user_id`, com a mesma guarda
+de cobertura de cenário: Ana não vê nenhuma linha cujo `user_id` seja o de Bruno.
+
+**(b) Escrita cruzada com `rowCount`, nunca com `toThrow`.** Ver a constraint
+global sobre isto. `authenticated` tem grant de `update` em três lugares:
+`organizations (nome)`, `users (nome)` e `advisor_profiles (nome_publico, bio)`.
+Nenhum tinha teste de escrita cruzada. Quebrar
+`organizations_atualiza_owner_ou_admin` para `using (true)` deixa a suíte verde —
+e um cliente renomeia **toda organização da plataforma** com
+`update public.organizations set nome = 'x'`, sem `where`, sem conhecer uuid
+nenhum. Para cada uma das três: como Ana, tentar escrever na linha alheia, afirmar
+`rowCount === 0`, e confirmar por `service_role` que o valor não mudou.
+
+**(c) Cobertura total, não só do eixo `org_id`.** A guarda de cenário atual só
+cobre tabelas com `org_id`. Acrescente uma classificação explícita — um mapa de
+tabela para eixo de isolamento (`org_id`, `user_id`, ou verificação dedicada com
+o motivo) — comparada contra `publicTables`. **Criar tabela nova deve quebrar a
+suíte** até que alguém declare por qual eixo ela é isolada. É a diferença entre
+uma rede que cresce com o schema e uma que envelhece em silêncio.
+
+Além disso:
+- `solitario` passa a ser criado com `papel_plataforma = 'advisor'`. Hoje ele é
+  `owner` e cobre o comportamento certo por acidente. "Advisor nunca acessa a
+  organização" é regra inviolável do produto e merece ser afirmada, não tropeçada.
+- `tabelasComOrgId` precisa filtrar `supabase_%`, como `publicTables` já faz.
+- O comentário sobre `node-pg` está factualmente errado: não é defeito de
+  inferência do driver, é resolução de tipo de parâmetro do próprio PostgreSQL —
+  um placeholder tem um único tipo por instrução, e `::text` o fixa. Reproduz-se
+  em psql puro, sem driver. Corrigir o comentário: comitado como afirmação de
+  fato, ele manda o próximo mantenedor ao issue tracker errado.
+
+> **Assimetria conhecida, deliberadamente não corrigida agora.**
+> `organizations_le_das_proprias` tem ramo `is_admin()`; `org_members_le_da_propria_org`
+> não. A facilitadora enxerga toda organização e **nenhum membro** delas. Não é
+> vazamento — falha fechada — mas é assimetria não intencional que o painel do
+> Fluxo 5 vai encontrar.
+>
+> Não ampliamos o acesso agora porque nada consome essa leitura ainda, e alargar
+> permissão sem consumidor é o oposto de "seguro > conveniente". O que a Tarefa 5
+> deve fazer é **afirmar o comportamento atual num teste**, para que a mudança,
+> quando vier, seja uma decisão registrada e não um efeito colateral.
+
 - [ ] **Step 2: Rodar o teste e confirmar que passa**
 
 Run: `npm run test -- tests/db/isolation.test.ts`
-Expected: PASS — 7 testes
+Expected: PASS — 7 testes da versão original, mais os acrescentados no Step 1b
 
 Se algum falhar, **não relaxe o teste** — o problema está na política RLS. Este é o teste que impede o pior defeito possível do produto.
 
