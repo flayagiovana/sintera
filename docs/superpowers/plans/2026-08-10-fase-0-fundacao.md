@@ -1733,6 +1733,52 @@ describe('isolamento entre organizações', () => {
     expect(tabelas.length).toBeGreaterThan(0);
   });
 
+  // ESTE TESTE É O QUE IMPEDE A VARREDURA DE VIRAR TEATRO.
+  //
+  // A varredura descobre tabelas por introspecção, mas o cenário é semeado à
+  // mão. Sem esta verificação, no dia em que a Fatia 1 criar `cases`, a
+  // varredura passaria a incluí-la, não encontraria linha alguma da Org B,
+  // contaria zero, e reportaria "sem vazamento" — verde, sem nunca ter testado
+  // nada. Um teste de isolamento que degrada em silêncio é pior que teste
+  // nenhum, porque produz confiança injustificada exatamente onde a falha é
+  // invisível e cara.
+  //
+  // Falhar aqui NÃO é sinal de vazamento: é a suíte avisando que uma tabela
+  // nova precisa de linha no cenário do `beforeAll`. Semeie a tabela; nunca
+  // remova a tabela da varredura.
+  it('o cenário semeia linha da Org B em toda tabela com org_id', async () => {
+    const semCobertura = await withServiceRole(async (c) => {
+      const tabelas = await tabelasComOrgId(c);
+      const faltando: string[] = [];
+      for (const tabela of tabelas) {
+        const { rows } = await c.query<{ n: string }>(
+          `select count(*)::text as n from public."${tabela}" where org_id = $1`,
+          [cenario.orgBId],
+        );
+        if (Number(rows[0]!.n) === 0) faltando.push(tabela);
+      }
+      return faltando;
+    });
+
+    expect(semCobertura).toEqual([]);
+  });
+
+  // Controle positivo. Sem ele, uma política quebrada para `using (false)` em
+  // toda tabela deixaria a suíte de isolamento inteira verde: nada vaza porque
+  // nada é legível. O teste não saberia distinguir "isolado corretamente" de
+  // "produto quebrado". Ana precisa enxergar as linhas DELA.
+  it('a própria organização continua visível — o isolamento não é cegueira', async () => {
+    const vistos = await asUser(cenario.anaId, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.org_members where org_id = $1`,
+        [cenario.orgAId],
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(vistos).toBeGreaterThan(0);
+  });
+
   it('nenhuma tabela com org_id devolve linhas da organização alheia', async () => {
     const tabelas = await withServiceRole(tabelasComOrgId);
 
@@ -1760,9 +1806,13 @@ describe('isolamento entre organizações', () => {
     expect(ids).toEqual([cenario.orgAId]);
   });
 
+  // A recusa vem da permissão de tabela (authenticated não tem insert em
+  // org_members), não da política. Nenhuma configuração produz as duas coisas:
+  // sem grant, o Postgres responde `permission denied` antes de consultar
+  // qualquer política. Por isso afirmamos o RESULTADO — a linha não existe —
+  // e não a mensagem de uma camada específica. Qual camada recusou é detalhe de
+  // implementação; que a escrita não aconteça é a garantia.
   it('nenhuma tabela com org_id aceita escrita para a organização alheia', async () => {
-    // org_members é o único caminho de escrita relevante nesta fase;
-    // as demais tabelas com org_id não têm política de insert.
     await expect(
       asUser(cenario.anaId, async (c) => {
         await c.query(
@@ -1771,7 +1821,18 @@ describe('isolamento entre organizações', () => {
           [cenario.orgBId, cenario.anaId],
         );
       }),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/permission denied|row-level security/i);
+
+    const vinculos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.org_members
+          where org_id = $1 and user_id = $2`,
+        [cenario.orgBId, cenario.anaId],
+      );
+      return Number(rows[0]!.n);
+    });
+
+    expect(vinculos).toBe(0);
   });
 
   it('um usuário sem organização não enxerga nada', async () => {
@@ -1792,19 +1853,21 @@ describe('isolamento entre organizações', () => {
 - [ ] **Step 2: Rodar o teste e confirmar que passa**
 
 Run: `npm run test -- tests/db/isolation.test.ts`
-Expected: PASS — 5 testes
+Expected: PASS — 7 testes
 
 Se algum falhar, **não relaxe o teste** — o problema está na política RLS. Este é o teste que impede o pior defeito possível do produto.
 
+A única exceção é *"o cenário semeia linha da Org B em toda tabela com org_id"*:
+falhar ali significa que existe tabela nova sem linha no cenário. A correção é
+semear a tabela no `beforeAll`, nunca tirá-la da varredura.
+
 - [ ] **Step 3: Confirmar que o teste realmente detecta um vazamento**
 
-Isto verifica que o teste não passa por vacuidade. Alterar temporariamente a política de `organizations` em `supabase/migrations/0002_users_and_members.sql`, trocando:
-
-```sql
-using (public.has_org_access(id));
-```
-
-por:
+Isto verifica que o teste não passa por vacuidade. Alterar temporariamente a
+política de leitura de `organizations` em
+`supabase/migrations/0002_users_and_members.sql`, trocando o `using` de
+`organizations_le_das_proprias` — que hoje é
+`id in (select public.member_org_ids()) or (select public.is_admin())` — por:
 
 ```sql
 using (true);
@@ -1819,9 +1882,12 @@ Expected: PASS
 - [ ] **Step 4: Commit**
 
 ```bash
-git add -A
+git add tests/db/isolation.test.ts
 git commit -m "test(db): matriz genérica de isolamento entre organizações"
 ```
+
+> **Nunca `git add -A`.** Pode haver edições de documento do controlador na
+> árvore. Adicione os caminhos que você criou, um a um.
 
 ---
 
@@ -3375,8 +3441,8 @@ Rodar esta lista antes de declarar a fase concluída. Cada item aponta o comando
 - [ ] **Papel de plataforma não é escalável pelo cliente** — `npm run test -- tests/db/users.test.ts`
 
 **Contagem esperada de testes ao final:** 4 (env) + 7 (guardas de catálogo) +
-10 (users) + 10 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos)
-= **47 testes**.
+10 (users) + 10 (tabelas de acesso) + 7 (isolamento) + 8 (convites) + 3 (segredos)
+= **49 testes**.
 
 A guarda de catálogo cresceu de 2 para 7, e é o número que mais importa aqui.
 Além de "toda tabela tem RLS" e "toda tabela tem política", ela verifica: a
