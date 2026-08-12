@@ -16,7 +16,7 @@ Estas regras valem para **todas** as tarefas deste plano. Os requisitos de cada 
 
 - **Toda tabela em `public` tem `enable row level security`.** Sem exceção. Há um teste que varre o catálogo do Postgres e falha se alguma escapar.
 - **Toda tabela em `public` declara `grant` explícito.** Não existe exposição automática: `auto_expose_new_tables = false` está fixado em `supabase/config.toml`. No Postgres, RLS só é avaliada **depois** da permissão de tabela — sem `grant`, a resposta é `permission denied` e a política nunca chega a rodar. Cada migration **primeiro revoga** (`revoke all ... from anon, authenticated`) e depois concede o mínimo que suas próprias políticas exigem. O revoke não é cerimônia: o bootstrap do Supabase concede `TRUNCATE` por padrão, e **RLS não se aplica a TRUNCATE** — quem o possui apaga a tabela inteira, de todos os inquilinos, numa instrução.
-- **`update` é concedido coluna a coluna, nunca por tabela.** Update de tabela inteira deixa o cliente reescrever qualquer coluna que a política não fixe explicitamente — inclusive colunas que ainda não existem. `with check (true)` é proibido: ele não restringe nada.
+- **`insert` e `update` para `authenticated` são concedidos coluna a coluna, nunca por tabela.** Grant de tabela inteira deixa o cliente escrever qualquer coluna que a política não fixe explicitamente — inclusive colunas que **ainda não existem**. Uma coluna acrescentada amanhã nasce escrevível pelo cliente, sem ninguém decidir isso. `with check (true)` é proibido: ele não restringe nada. Vale igualmente para `insert`: `id`, carimbos de tempo e campos de estado devem vir de `default` ou do servidor, nunca do corpo da requisição. Há uma guarda de catálogo que falha se algum grant de `insert` ou `update` a `authenticated` for de tabela inteira. **Se essa guarda incomodar, a resposta é enumerar as colunas, não remover a guarda.**
 - **`anon` não recebe nada, e há um teste que prova isso.** `service_role` recebe DML completo.
 - **Toda view em `public` precisa de `security_invoker = true`.** Sem isso ela roda com os privilégios de quem a criou, ignora a RLS das tabelas por baixo, e o PostgREST a expõe — devolvendo linhas de todos os inquilinos com a suíte de testes verde. Há um teste que falha se alguma view escapar.
 - **`service_role` só é instanciado em `src/db/admin.ts`.** Importar esse módulo fora da allowlist definida em `tests/security/admin-import.test.ts` faz o teste falhar.
@@ -1227,6 +1227,36 @@ Acrescentar a `tests/db/rls-enabled.test.ts`:
     expect(concedidos).toEqual([]);
   });
 
+  // A guarda bidirecional acima compara EXISTÊNCIA de grant contra existência de
+  // política — nunca granularidade. `has_any_column_privilege` responde `true`
+  // tanto para um grant de uma coluna quanto para um de tabela inteira, então
+  // trocar `grant update (nome)` por `grant update` passaria despercebido por
+  // todas as outras guardas.
+  //
+  // Sem este teste, a regra "coluna a coluna" dependeria de alguém lembrar de
+  // escrever um teste específico por tabela — exatamente o modo de falha que a
+  // ADR-002 existe para eliminar. A distinção é limpa no catálogo: um grant de
+  // tabela inteira faz `has_table_privilege` responder `true`; um grant por
+  // coluna, não.
+  it('insert e update de authenticated são por coluna, nunca de tabela inteira', async () => {
+    const largos = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ item: string }>(
+        `select format('%s: grant de %s de TABELA INTEIRA para authenticated',
+                       t.tablename, p.comando) as item
+           from pg_tables t,
+                unnest(array['INSERT','UPDATE']) as p(comando)
+          where t.schemaname = 'public'
+            and t.tablename not like 'supabase_%'
+            and has_table_privilege('authenticated',
+                                    format('public.%I', t.tablename), p.comando)
+          order by 1`,
+      );
+      return rows.map((r) => r.item);
+    });
+
+    expect(largos).toEqual([]);
+  });
+
   // Views são o buraco mais provável deste produto. Uma view sem
   // `security_invoker` roda com os privilégios de quem a criou, ignora a RLS
   // das tabelas por baixo, e o PostgREST a expõe automaticamente. O resultado
@@ -1503,7 +1533,11 @@ create table public.consents (
   versao_texto  text        not null,
   texto_hash    text        not null,
   granted_at    timestamptz not null default now(),
-  revoked_at    timestamptz
+  revoked_at    timestamptz,
+  -- Revogar antes de conceder é incoerente. Sem esta checagem, um cliente grava
+  -- um consentimento que já nasce revogado numa data anterior à concessão.
+  constraint consents_revogacao_posterior
+    check (revoked_at is null or revoked_at >= granted_at)
 );
 
 create index consents_user_idx on public.consents (user_id, tipo);
@@ -1553,20 +1587,39 @@ revoke all on public.advisor_profiles from anon, authenticated;
 revoke all on public.consents         from anon, authenticated;
 revoke all on public.audit_log        from anon, authenticated;
 
--- Update coluna a coluna: `status` e `prazo_padrao_dias` são decisões da
--- facilitadora, não do advisor sobre si mesmo.
-grant select                              on public.advisor_profiles to authenticated;
-grant update (nome_publico, tecnicas, bio) on public.advisor_profiles to authenticated;
-grant select, insert, update, delete      on public.advisor_profiles to service_role;
+-- Update coluna a coluna. `status`, `prazo_padrao_dias` e `tecnicas` são
+-- decisões da facilitadora, não do advisor sobre si mesmo: ela seleciona os
+-- advisors e a certificação está no backlog. Deixar `tecnicas` autodeclarável
+-- seria incoerente com proteger `status`, e vira problema concreto no momento
+-- em que a tela de atribuição filtrar advisors por técnica.
+grant select                    on public.advisor_profiles to authenticated;
+grant update (nome_publico, bio) on public.advisor_profiles to authenticated;
+grant select, insert, update, delete on public.advisor_profiles to service_role;
 
-grant select, insert                 on public.consents         to authenticated;
-grant select, insert, update, delete on public.consents         to service_role;
+-- Insert coluna a coluna. Com grant de tabela inteira o cliente escolhe o
+-- próprio `granted_at` e já nasce com `revoked_at` preenchido — a revogação
+-- deixaria de ser um ato registrado e passaria a ser um campo do formulário.
+-- `id` e os carimbos de tempo vêm de `default`, nunca do corpo da requisição.
+grant select                                        on public.consents to authenticated;
+grant insert (user_id, tipo, versao_texto, texto_hash) on public.consents to authenticated;
+grant select, insert, update, delete                on public.consents to service_role;
 
 -- Só select: o log é append-only e escrito exclusivamente por service_role.
 -- O grant de select existe porque a admin é um usuário `authenticated`, e é a
 -- política `audit_log_le_admin` que a distingue dos demais.
 grant select                         on public.audit_log        to authenticated;
 grant insert, select                 on public.audit_log        to service_role;
+
+-- O `revoke all` acima só atinge anon e authenticated. `service_role` mantém do
+-- bootstrap do Supabase o ACL `arDxtm`, e `D` é TRUNCATE: recusar `delete` e
+-- permitir `truncate` é uma porta trancada com a janela aberta ao lado.
+--
+-- Só o audit_log recebe este tratamento, e a razão é específica: nas outras
+-- tabelas o service_role legitimamente apaga dados (a exclusão de organização
+-- da Fase 4). Aqui não. O log de auditoria precisa resistir ao próprio servidor
+-- da plataforma — é o que impede que um operador, ou um servidor comprometido,
+-- apague o rastro do que fez. Um log que o atacante pode zerar não é auditoria.
+revoke truncate on public.audit_log from service_role;
 ```
 
 Aplicar: `npm run db:reset`
@@ -3321,16 +3374,21 @@ Rodar esta lista antes de declarar a fase concluída. Cada item aponta o comando
 - [ ] **CI roda lint, typecheck e testes; falha bloqueia publicação** — Tarefa 9, Step 4.
 - [ ] **Papel de plataforma não é escalável pelo cliente** — `npm run test -- tests/db/users.test.ts`
 
-**Contagem esperada de testes ao final:** 4 (env) + 6 (guardas de catálogo) +
-10 (users) + 6 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos)
-= **42 testes**.
+**Contagem esperada de testes ao final:** 4 (env) + 7 (guardas de catálogo) +
+10 (users) + 10 (tabelas de acesso) + 5 (isolamento) + 8 (convites) + 3 (segredos)
+= **47 testes**.
 
-A guarda de catálogo cresceu de 2 para 6 durante a Tarefa 3, e é o número que mais
-importa aqui: além de "toda tabela tem RLS" e "toda tabela tem política", ela agora
-verifica a correspondência bidirecional entre grant e política, a ausência total de
-privilégio para `anon`, a ausência de TRUNCATE/REFERENCES/TRIGGER para
-`authenticated`, e `security_invoker` em toda view. Cada tabela criada daqui em
-diante é verificada por essas seis sem que ninguém precise lembrar.
+A guarda de catálogo cresceu de 2 para 7, e é o número que mais importa aqui.
+Além de "toda tabela tem RLS" e "toda tabela tem política", ela verifica: a
+correspondência bidirecional entre grant e política; a ausência total de
+privilégio para `anon`; a ausência de TRUNCATE/REFERENCES/TRIGGER para
+`authenticated`; que todo `insert` e `update` de `authenticated` seja por coluna e
+nunca de tabela inteira; e `security_invoker` em toda view.
+
+Cada tabela criada daqui em diante é verificada por essas sete sem que ninguém
+precise lembrar. **É essa a diferença entre uma regra escrita num documento e uma
+regra que o CI aplica.** As sete nasceram de defeitos reais encontrados em revisão,
+não de teoria: cada uma existe porque algo passou por baixo dela antes.
 
 ---
 

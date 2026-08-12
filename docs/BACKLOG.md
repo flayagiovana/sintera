@@ -79,5 +79,30 @@ gate de aprovação. Nenhuma mudança estrutural necessária.
 
 ## Dívidas técnicas aceitas conscientemente
 
-Nenhuma ainda — a implementação não começou. Cada dívida assumida durante uma fatia
-vertical é registrada aqui com data, motivo e condição de pagamento.
+Cada dívida assumida durante uma fatia vertical é registrada aqui com data, motivo e
+condição de pagamento.
+
+### 2026-08-12 — `consents.texto_hash` não prova nada ainda
+
+**O que é.** O usuário registra o próprio consentimento e escolhe livremente `tipo`,
+`versao_texto` e `texto_hash`. Não existe tabela de textos canônicos contra a qual o
+hash possa ser conferido, nem constraint que o valide. Os carimbos de tempo e a
+revogação já foram fechados (grant por coluna, `granted_at` vem de `default`), mas os
+três campos que descrevem *a que* a pessoa consentiu continuam sendo declaração não
+verificada de quem consente.
+
+**Por que aceitamos.** Fechar isso exige uma tabela de textos de consentimento
+versionados, populada por migration, mais a verificação do hash na fronteira da rota.
+Isso é a Fase 4, e nenhuma hipótese central do MVP depende disso agora: no piloto os
+consentimentos são poucos e a facilitadora conhece cada participante.
+
+**O que isso significa hoje.** `SECURITY_PRIVACY.md` apoia a posição jurídica em
+"consentimentos registrados com tipo, versão do texto, hash do texto e data". Enquanto
+esta dívida existir, essa frase descreve o formato do registro, **não** uma prova
+criptográfica de a que a pessoa consentiu. Isso reforça — e não contradiz — a posição
+já declarada de que o produto não é afirmado como juridicamente compatível com a LGPD
+sem revisão de terceiros.
+
+**Condição de pagamento.** Antes do piloto com empresários reais, ou no primeiro
+momento em que um consentimento precisar ser oposto a alguém. O que falta: tabela
+`consent_texts` versionada e verificação do hash no servidor.
