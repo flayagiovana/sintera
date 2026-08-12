@@ -1479,9 +1479,13 @@ create table public.advisor_profiles (
 
 alter table public.advisor_profiles enable row level security;
 
+-- `(select public.is_admin())` e não `public.is_admin()`: envolver a chamada faz
+-- o planejador avaliá-la UMA vez por consulta (InitPlan) em vez de uma vez por
+-- linha varrida. Funções `security definer` não são inlináveis. Este é o padrão
+-- fixado na Tarefa 3 e vale para toda política daqui em diante.
 create policy advisor_profiles_le_proprio_ou_admin
   on public.advisor_profiles for select
-  using (user_id = auth.uid() or public.is_admin());
+  using (user_id = auth.uid() or (select public.is_admin()));
 
 create policy advisor_profiles_atualiza_proprio
   on public.advisor_profiles for update
@@ -1508,7 +1512,7 @@ alter table public.consents enable row level security;
 
 create policy consents_le_proprio_ou_admin
   on public.consents for select
-  using (user_id = auth.uid() or public.is_admin());
+  using (user_id = auth.uid() or (select public.is_admin()));
 
 create policy consents_registra_proprio
   on public.consents for insert
@@ -1537,7 +1541,7 @@ alter table public.audit_log enable row level security;
 
 create policy audit_log_le_admin
   on public.audit_log for select
-  using (public.is_admin());
+  using ((select public.is_admin()));
 
 -- Sem política de insert: apenas service_role escreve.
 
@@ -1570,7 +1574,7 @@ Aplicar: `npm run db:reset`
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm run test -- tests/db/access-tables.test.ts`
-Expected: PASS — 6 testes
+Expected: PASS — 7 testes
 
 - [ ] **Step 5: Rodar a suíte inteira**
 
@@ -1580,9 +1584,14 @@ Expected: PASS — todos os arquivos, incluindo a guarda de RLS com as três nov
 - [ ] **Step 6: Commit**
 
 ```bash
-git add -A
+git add supabase/migrations/0003_access_tables.sql tests/db/access-tables.test.ts
 git commit -m "feat(db): advisor_profiles, consents e audit_log com políticas de acesso"
 ```
+
+> **Nunca `git add -A` aqui.** Já aconteceu duas vezes nesta fase: o implementador
+> varreu para dentro do próprio commit edições de documento que o controlador
+> tinha em andamento. O conteúdo saiu certo, o histórico saiu enganoso. Adicione
+> os caminhos que você criou, um a um.
 
 ---
 
