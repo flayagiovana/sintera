@@ -2006,12 +2006,15 @@ git commit -m "test(db): matriz genérica de isolamento entre organizações"
 - Create: `src/app/login/page.tsx`, `src/app/(app)/layout.tsx`, `src/app/(app)/inicio/page.tsx`
 - Modify: `src/app/page.tsx` (redireciona para `/login` ou `/inicio`)
 
+**Files (emenda):**
+- Create também: `tests/auth/context.test.ts`, e o helper `clienteAutenticado` em `tests/helpers/db.ts`.
+
 **Interfaces:**
-- Consumes: `env` de `src/lib/env.ts`; tabelas `public.users`, `public.org_members`.
+- Consumes: `env` de `src/lib/env.server.ts`; tabelas `public.users`, `public.org_members`.
 - Produces:
   - `src/db/client.ts` — `createServerClient(): Promise<SupabaseClient>` (respeita RLS, lê a sessão dos cookies).
   - `src/db/admin.ts` — `createAdminClient(): SupabaseClient` (service_role, ignora RLS).
-  - `src/auth/context.ts` — `type AuthContext = { userId: string; email: string; nome: string; role: 'owner' | 'advisor' | 'admin'; orgIds: string[] }` e `getAuthContext(): Promise<AuthContext | null>` e `requireAuth(): Promise<AuthContext>`.
+  - `src/auth/context.ts` — `type AuthContext = { userId: string; email: string; nome: string; role: 'owner' | 'advisor' | 'admin'; orgIds: string[] }`, `resolverContexto(supabase): Promise<AuthContext | null>` (**puro: recebe o cliente, não toca em `cookies()` — é o que torna o contexto testável**), `getAuthContext(): Promise<AuthContext | null>` e `requireAuth(): Promise<AuthContext>`.
   - `src/auth/actions.ts` — server actions `entrar(anterior: { erro: string } | null, formData: FormData): Promise<{ erro: string }>` (assinatura de `useActionState`; em caso de sucesso chama `redirect`, que interrompe a execução) e `sair(): Promise<void>`.
 
 - [ ] **Step 1: Criar o cliente que respeita RLS**
@@ -2078,11 +2081,16 @@ export function createAdminClient() {
 
 - [ ] **Step 3: Criar o contexto de autorização**
 
-Criar `src/auth/context.ts`:
+São DOIS arquivos, e a separação é deliberada: `src/auth/resolver.ts` não importa
+nada do Next, e por isso pode ser exercitado pelo Vitest contra o Supabase local
+sem arrastar `cookies()` nem o runtime de requisição para dentro do teste. Um
+teste que quebra por infraestrutura é um teste que alguém acaba enfraquecendo —
+e este é justamente o teste que o threat model exige.
+
+Criar `src/auth/resolver.ts`:
 
 ```ts
-import { redirect } from 'next/navigation';
-import { createServerClient } from '@/db/client';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 export type PapelPlataforma = 'owner' | 'advisor' | 'admin';
 
@@ -2095,12 +2103,24 @@ export type AuthContext = {
 };
 
 /**
- * Resolve quem é o usuário desta requisição.
- * O papel vem SEMPRE do banco, nunca de cookie, header ou corpo da requisição.
+ * Resolve quem é o usuário, a partir de um cliente Supabase já autenticado.
+ *
+ * O papel vem SEMPRE de `public.users`, lido sob RLS — nunca de cookie, header,
+ * corpo da requisição ou `user_metadata`. `user_metadata` é escrito pelo
+ * próprio usuário no cadastro: confiar nele para autorização seria entregar a
+ * escolha do papel a quem se cadastra. A migration 0002 já protege o banco
+ * (o trigger ignora `raw_user_meta_data` e a política de update proíbe
+ * autopromoção); esta função é a metade da aplicação da mesma regra, e
+ * tests/auth/context.test.ts é o que a mantém honesta.
+ *
+ * Recebe o cliente em vez de construí-lo porque `createServerClient()` depende
+ * de `cookies()` do Next, que não existe fora de uma requisição. Separar as
+ * duas coisas é o que permite testar esta função contra o Supabase local, pelo
+ * mesmo caminho que a aplicação usa: PostgREST com RLS ligada.
  */
-export async function getAuthContext(): Promise<AuthContext | null> {
-  const supabase = await createServerClient();
-
+export async function resolverContexto(
+  supabase: SupabaseClient,
+): Promise<AuthContext | null> {
   const { data: sessao } = await supabase.auth.getUser();
   const authUser = sessao.user;
   if (!authUser) return null;
@@ -2111,8 +2131,23 @@ export async function getAuthContext(): Promise<AuthContext | null> {
     .eq('id', authUser.id)
     .single();
 
-  if (!perfil) return null;
+  // Sessão válida e sem linha em public.users é invariante quebrada: o trigger
+  // handle_new_auth_user deveria ter criado a linha. NÃO devolvemos null aqui —
+  // null significaria "não autenticado", requireAuth mandaria para /login, o
+  // login funcionaria (a sessão é válida!) e voltaríamos para cá: um laço de
+  // redirecionamento infinito, sem mensagem, impossível de diagnosticar pela
+  // tela. Falhar alto é pior para uma pessoa e muito melhor para todas as
+  // outras: o erro aparece, em vez de virar um cliente preso na porta.
+  if (!perfil) {
+    throw new Error(
+      `Sessão válida sem perfil em public.users (id ${authUser.id}). ` +
+        'O trigger handle_new_auth_user falhou ou a linha foi removida.',
+    );
+  }
 
+  // Sem filtro por org_id de propósito: quem filtra é a RLS
+  // (org_members_le_da_propria_org). Se um dia esta linha voltar org alheia, o
+  // problema é a política, e tests/db/isolation.test.ts falha antes daqui.
   const { data: vinculos } = await supabase.from('org_members').select('org_id');
 
   return {
@@ -2123,6 +2158,26 @@ export async function getAuthContext(): Promise<AuthContext | null> {
     orgIds: (vinculos ?? []).map((v) => v.org_id),
   };
 }
+```
+
+Criar `src/auth/context.ts` — a metade que conhece o Next:
+
+```ts
+import { cache } from 'react';
+import { redirect } from 'next/navigation';
+import { createServerClient } from '@/db/client';
+import { resolverContexto, type AuthContext } from '@/auth/resolver';
+
+export type { AuthContext, PapelPlataforma } from '@/auth/resolver';
+
+/**
+ * `cache()` deduplica por requisição. Sem ele, layout e página chamam
+ * `requireAuth()` cada um por sua conta e a mesma pessoa custa duas idas ao
+ * servidor de auth e quatro consultas por navegação.
+ */
+export const getAuthContext = cache(async (): Promise<AuthContext | null> => {
+  return resolverContexto(await createServerClient());
+});
 
 export async function requireAuth(): Promise<AuthContext> {
   const ctx = await getAuthContext();
@@ -2187,14 +2242,45 @@ Criar `src/middleware.ts`:
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 
+/**
+ * ⚠️ ESTE MIDDLEWARE NÃO É A FRONTEIRA DE AUTORIZAÇÃO.
+ *
+ * Ele existe para duas coisas: renovar o cookie de sessão e evitar que quem não
+ * está autenticado veja uma tela piscar antes do redirecionamento. É conforto,
+ * não segurança.
+ *
+ * As fronteiras reais são duas, e nenhuma delas mora aqui:
+ *   1. `requireAuth()` em cada layout e página server-side;
+ *   2. RLS no Postgres, que recusa a linha mesmo que 1 falhe.
+ *
+ * Historicamente, middleware de framework já foi contornável por header
+ * forjado. Por isso nada que dependa SÓ deste arquivo pode ser considerado
+ * protegido: acrescentar uma rota a ROTAS_PUBLICAS nunca desprotege dado
+ * algum, e remover este arquivo inteiro não vazaria uma linha sequer.
+ */
 const ROTAS_PUBLICAS = ['/login', '/convite'];
+
+/** Casa a rota exata e os filhos dela, mas não `/loginfalso`. */
+function ehPublica(caminho: string): boolean {
+  return ROTAS_PUBLICAS.some((p) => caminho === p || caminho.startsWith(`${p}/`));
+}
 
 export async function middleware(request: NextRequest) {
   let response = NextResponse.next({ request });
 
+  // Sem `!`. Variável ausente aqui deixaria o cliente indefinido e todo mundo
+  // seria mandado para /login com um erro ilegível; melhor dizer o que falta.
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) {
+    throw new Error(
+      'NEXT_PUBLIC_SUPABASE_URL e NEXT_PUBLIC_SUPABASE_ANON_KEY são obrigatórias no middleware.',
+    );
+  }
+
   const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    url,
+    anonKey,
     {
       cookies: {
         getAll: () => request.cookies.getAll(),
@@ -2213,12 +2299,19 @@ export async function middleware(request: NextRequest) {
 
   const { data } = await supabase.auth.getUser();
   const caminho = request.nextUrl.pathname;
-  const publica = ROTAS_PUBLICAS.some((p) => caminho.startsWith(p));
+  const publica = ehPublica(caminho);
 
   if (!data.user && !publica) {
-    const url = request.nextUrl.clone();
-    url.pathname = '/login';
-    return NextResponse.redirect(url);
+    const destino = request.nextUrl.clone();
+    destino.pathname = '/login';
+    return NextResponse.redirect(destino);
+  }
+
+  // Quem já entrou não tem por que ver a tela de login de novo.
+  if (data.user && caminho === '/login') {
+    const destino = request.nextUrl.clone();
+    destino.pathname = '/inicio';
+    return NextResponse.redirect(destino);
   }
 
   return response;
@@ -2356,7 +2449,147 @@ export default async function RootPage() {
 }
 ```
 
-- [ ] **Step 8: Verificar manualmente**
+- [ ] **Step 8: Testar o contexto de autorização — o papel vem do servidor**
+
+Este passo não é opcional e não pode ser substituído por verificação manual.
+`SECURITY_PRIVACY.md` lista, no threat model, *"Escalada de privilégio — papel
+lido do servidor — **Teste: papel forjado no request é rejeitado**"*, e
+`ACCEPTANCE_CRITERIA.md` repete na Camada 1: *"Papel forjado no request é
+ignorado."* A Tarefa 3 já provou a metade do banco (o trigger ignora
+`raw_user_meta_data`; a política de update proíbe autopromoção). Falta a metade
+da aplicação, que é exatamente o código deste passo.
+
+Acrescentar a `tests/helpers/db.ts`:
+
+```ts
+export const SENHA_TESTE = 'senha-de-teste-123';
+
+function anonKeys() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anon) throw new Error('Rode `npm run test:env` antes dos testes.');
+  return { url, anon };
+}
+
+/** Cliente sem sessão — o mesmo que o navegador de um visitante. */
+export function clienteAnonimo() {
+  const { url, anon } = anonKeys();
+  return createClient(url, anon, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+/**
+ * Cliente autenticado como o usuário, pela chave anônima.
+ * Passa por PostgREST com RLS ligada — o MESMO caminho da aplicação, e não o
+ * atalho de superusuário que `withServiceRole` usa.
+ */
+export async function clienteAutenticado(email: string, senha = SENHA_TESTE) {
+  const c = clienteAnonimo();
+  const { error } = await c.auth.signInWithPassword({ email, password: senha });
+  if (error) throw error;
+  return c;
+}
+```
+
+Criar `tests/auth/context.test.ts`:
+
+```ts
+import { beforeEach, describe, expect, it } from 'vitest';
+import { resolverContexto } from '@/auth/resolver';
+import {
+  clienteAnonimo,
+  clienteAutenticado,
+  createTestUser,
+  resetDb,
+  withServiceRole,
+} from '../helpers/db';
+
+describe('contexto de autorização', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('ignora papel forjado no metadata do cadastro', async () => {
+    // Tudo que uma pessoa mal-intencionada consegue escrever sozinha no
+    // cadastro. `user_metadata` é campo do usuário, não da plataforma.
+    const impostor = await createTestUser('impostor@exemplo.com', {
+      nome: 'Impostor',
+      papel_plataforma: 'admin',
+      papel: 'admin',
+      role: 'admin',
+      platform_role: 'admin',
+    });
+
+    const supabase = await clienteAutenticado('impostor@exemplo.com');
+    const ctx = await resolverContexto(supabase);
+
+    expect(ctx?.role).toBe('owner');
+
+    // CONTROLE POSITIVO — sem ele, `resolverContexto` poderia devolver 'owner'
+    // fixo e o teste acima passaria sem provar coisa alguma.
+    await withServiceRole(async (c) => {
+      await c.query(`update public.users set papel_plataforma = 'admin' where id = $1`, [
+        impostor.id,
+      ]);
+    });
+    const depois = await resolverContexto(await clienteAutenticado('impostor@exemplo.com'));
+    expect(depois?.role).toBe('admin');
+  });
+
+  it('orgIds traz só as organizações do próprio usuário', async () => {
+    const ana = await createTestUser('ana-ctx@exemplo.com', { nome: 'Ana' });
+    await createTestUser('bruno-ctx@exemplo.com', { nome: 'Bruno' });
+
+    const orgAId = await withServiceRole(async (c) => {
+      const a = await c.query<{ id: string }>(
+        `insert into public.organizations (nome, slug) values ('Org A', 'org-a-ctx') returning id`,
+      );
+      // Org B existe e Ana NÃO é membro dela. É a linha que o teste precisa
+      // não ver; sem ela, a asserção abaixo seria verdadeira por vacuidade.
+      await c.query(
+        `insert into public.organizations (nome, slug) values ('Org B', 'org-b-ctx')`,
+      );
+      await c.query(
+        `insert into public.org_members (org_id, user_id, papel) values ($1, $2, 'owner')`,
+        [a.rows[0]!.id, ana.id],
+      );
+      return a.rows[0]!.id;
+    });
+
+    const ctx = await resolverContexto(await clienteAutenticado('ana-ctx@exemplo.com'));
+    expect(ctx?.orgIds).toEqual([orgAId]);
+  });
+
+  it('devolve null sem sessão', async () => {
+    expect(await resolverContexto(clienteAnonimo())).toBeNull();
+  });
+
+  it('falha alto — e não em laço de redirecionamento — se a sessão não tiver perfil', async () => {
+    const orfao = await createTestUser('orfao@exemplo.com', { nome: 'Órfão' });
+    const supabase = await clienteAutenticado('orfao@exemplo.com');
+
+    await withServiceRole(async (c) => {
+      await c.query(`delete from public.users where id = $1`, [orfao.id]);
+    });
+
+    await expect(resolverContexto(supabase)).rejects.toThrow(/sem perfil/i);
+  });
+});
+```
+
+Run: `npx vitest run tests/auth/context.test.ts`
+Expected: 4 passam.
+
+Verificar que não são vazios — quebrar de propósito e observar cada um acusar:
+
+1. Em `resolverContexto`, trocar a leitura do papel por
+   `role: (authUser.user_metadata?.papel_plataforma ?? perfil.papel_plataforma)` —
+   exatamente o erro que o teste existe para pegar.
+   Expected: `ignora papel forjado` falha com `expected 'admin' to be 'owner'`.
+2. Reverter e confirmar os 4 verdes de novo.
+
+- [ ] **Step 9: Verificar manualmente**
 
 ```bash
 npm run test:env && cp .env.test .env.local
@@ -2385,12 +2618,13 @@ import('@supabase/supabase-js').then(async ({ createClient }) => {
 Entrar com `teste@exemplo.com` / `senha-de-teste-123`.
 Expected: chega em `/inicio` mostrando o nome, papel `owner` e 0 organizações. O botão Sair volta ao login. Acessar `/inicio` deslogado redireciona para `/login`.
 
-- [ ] **Step 9: Rodar lint, typecheck, testes e build**
+- [ ] **Step 10: Rodar lint, typecheck, testes e build**
 
 Run: `npm run lint && npm run typecheck && npm run test && npm run build`
-Expected: os quatro passam.
+Expected: os quatro passam. A suíte inteira, não só o arquivo novo — a Tarefa 5
+deixou 53 testes verdes e nenhum deles pode regredir.
 
-- [ ] **Step 10: Commit**
+- [ ] **Step 11: Commit**
 
 ```bash
 git add -A
