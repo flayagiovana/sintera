@@ -29,7 +29,7 @@ export async function criarOrganizacao(
 
   if (error) throw new Error(`Não foi possível criar a organização: ${error.message}`);
 
-  await db.from('audit_log').insert({
+  const { error: erroAuditoria } = await db.from('audit_log').insert({
     actor_user_id: ctx.userId,
     acao: 'organizacao_criada',
     recurso_tipo: 'organization',
@@ -37,6 +37,17 @@ export async function criarOrganizacao(
     org_id: data.id,
     metadata: { slug: dados.slug },
   });
+
+  // Organização criada sem rastro é falha, não sucesso. Como ela ainda não tem
+  // membro nem dado algum, desfazer é seguro — e devolve o `slug`, que é único:
+  // sem isso, a nova tentativa esbarraria em "slug já existe" e a facilitadora
+  // ficaria travada sem entender por quê.
+  if (erroAuditoria) {
+    await db.from('organizations').delete().eq('id', data.id);
+    throw new Error(
+      `Falha ao registrar a auditoria da organização: ${erroAuditoria.message}`,
+    );
+  }
 
   return { id: data.id };
 }

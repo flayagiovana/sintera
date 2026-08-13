@@ -158,3 +158,37 @@ formulário: senha errada não cria sessão, `sair()` limpa o cookie.
 
 **Condição de pagamento.** Junto com os testes de fumaça da Camada 4, antes do
 piloto.
+
+### 2026-08-13 — não existe revogação de convite
+
+**O que é.** `criarConvite` emite um link que vale 7 dias e concede papel de
+plataforma a quem o abrir. Não existe `revogarConvite`, nem tela, nem qualquer
+caminho pela aplicação para cancelar um convite já enviado. O único recurso é
+`update`/`delete` manual no banco.
+
+**Por que importa mais do que parece.** O erro mais provável deste fluxo na vida
+real não é ataque: é a facilitadora digitar o e-mail errado num convite de
+`owner`. Isso põe uma credencial viva por 7 dias, apontando para uma organização
+real, na caixa de entrada de uma pessoa desconhecida — que basta clicar para
+virar dona daquela organização no sistema.
+
+**Por que aceitamos por ora.** No piloto os convites são pouquíssimos e a
+facilitadora conhece cada participante; e o caminho manual existe. Fechar bem
+exige a tela de administração, que é a decisão de escopo registrada abaixo.
+
+**Condição de pagamento.** Junto da tela de administração, e obrigatoriamente
+antes do primeiro convite enviado a alguém que não seja a própria fundadora.
+
+### 2026-08-13 — o token do convite viaja no caminho da URL
+
+**O que é.** O link é `APP_URL/convite/<token>`, com o token de 256 bits no path.
+Caminhos de URL entram em log de acesso do provedor de hospedagem, no histórico
+do navegador e — com `EMAIL_DRIVER=console` — no log da aplicação.
+
+**Por que aceitamos.** O token é de uso único, expira em 7 dias, e é o padrão da
+indústria para links de convite. A alternativa (token no fragmento, resgatado por
+JavaScript) troca uma exposição por outra e complica o fluxo.
+
+**Condição de pagamento.** Reavaliar se o volume de convites crescer, ou se algum
+provedor de log passar a reter conteúdo de URL por muito tempo. A Tarefa 9 precisa
+garantir `EMAIL_DRIVER=resend` em produção, o que fecha a via do log da aplicação.

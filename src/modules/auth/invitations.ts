@@ -19,9 +19,20 @@ const criarSchema = z
   });
 
 const aceitarSchema = z.object({
-  token: z.string().min(20),
-  nome: z.string().trim().min(2, 'Informe seu nome.'),
-  senha: z.string().min(8, 'A senha precisa de ao menos 8 caracteres.'),
+  // A mensagem é a mesma de token inexistente, e de propósito: um token curto
+  // demais é um token que não existe. Sem isto, o texto padrão do Zod ("Too
+  // small: expected string to have >=20 characters") chegava em inglês à tela
+  // de quem foi convidada, e ainda distinguia "malformado" de "inexistente".
+  token: z.string().min(20, 'Convite inválido ou expirado.'),
+  nome: z.string().trim().min(2, 'Informe seu nome.').max(120, 'Nome muito longo.'),
+  // O teto de 72 é do bcrypt do servidor de auth: acima disso ele devolve erro
+  // interno, que a tela traduz como "tente novamente em instantes" — para uma
+  // condição permanente. A pessoa retentaria para sempre. Melhor recusar aqui,
+  // com uma frase que diz o que fazer.
+  senha: z
+    .string()
+    .min(8, 'A senha precisa de ao menos 8 caracteres.')
+    .max(72, 'A senha pode ter no máximo 72 caracteres.'),
 });
 
 /** O token vai por e-mail; no banco guardamos só o hash. */
@@ -60,6 +71,23 @@ export async function criarConvite(
 
   const url = `${env.APP_URL}/convite/${token}`;
 
+  // A auditoria vem ANTES do envio, e é verificada. O que se registra aqui é
+  // "saiu um link que concede papel de plataforma" — e esse registro precisa
+  // existir antes de o link sair, não depois. Se a auditoria falhar, o convite
+  // fica no banco sem token conhecido por ninguém: inútil e inofensivo, que é
+  // o lado certo para errar.
+  const { error: erroAuditoria } = await db.from('audit_log').insert({
+    actor_user_id: ctx.userId,
+    acao: 'convite_criado',
+    recurso_tipo: 'invitation',
+    recurso_id: data.id,
+    org_id: dados.orgId ?? null,
+    metadata: { papel_destino: dados.papelDestino },
+  });
+  if (erroAuditoria) {
+    throw new Error(`Falha ao registrar a auditoria do convite: ${erroAuditoria.message}`);
+  }
+
   await enviarEmail({
     para: dados.email,
     assunto: 'Seu acesso à Sintera',
@@ -69,15 +97,6 @@ export async function criarConvite(
       <p><a href="${url}">${url}</a></p>
       <p>O link vale por ${VALIDADE_DIAS} dias.</p>
     `,
-  });
-
-  await db.from('audit_log').insert({
-    actor_user_id: ctx.userId,
-    acao: 'convite_criado',
-    recurso_tipo: 'invitation',
-    recurso_id: data.id,
-    org_id: dados.orgId ?? null,
-    metadata: { papel_destino: dados.papelDestino },
   });
 
   return { url };
@@ -165,27 +184,63 @@ export async function aceitarConvite(input: {
         .insert({ org_id: convite.org_id, user_id: userIdCriado, papel: 'owner' });
       if (e3) throw new Error(`Falha ao vincular à organização: ${e3.message}`);
     }
+
+    // A auditoria fica DENTRO do try. `SECURITY_PRIVACY.md` lista mudança de
+    // papel como a primeira ação que o audit_log registra — conceder papel de
+    // plataforma sem deixar rastro não é sucesso, é falha silenciosa. Aqui
+    // dentro, uma falha de auditoria aciona a compensação e desfaz tudo, em vez
+    // de devolver "deu certo" para um papel concedido às escuras.
+    const { error: e4 } = await db.from('audit_log').insert({
+      actor_user_id: userIdCriado,
+      acao: 'convite_aceito',
+      recurso_tipo: 'invitation',
+      recurso_id: convite.id,
+      org_id: convite.org_id,
+      metadata: { papel_destino: convite.papel_destino },
+    });
+    if (e4) throw new Error(`Falha ao registrar a auditoria: ${e4.message}`);
   } catch (erro) {
     // COMPENSAÇÃO. Uma falha transitória não pode queimar o único link que a
     // pessoa tem. Apagar o usuário de auth cascateia para public.users (o FK é
     // `on delete cascade`), e devolver o convite ao estado não usado permite
-    // tentar de novo. A ordem importa: solta o convite por último, para que ele
-    // nunca fique reutilizável com um usuário órfão ainda de pé.
-    if (userIdCriado) await db.auth.admin.deleteUser(userIdCriado);
-    await db.from('invitations').update({ aceito_em: null }).eq('id', convite.id);
+    // tentar de novo.
+    //
+    // `deleteUser` NÃO LANÇA — devolve `{ error }`. Uma versão anterior deste
+    // bloco ignorava esse retorno e afirmava, no comentário, que a ordem das
+    // duas operações bastava. Não bastava: com o delete falhando, o convite era
+    // reaberto com a conta ainda de pé E COM O PAPEL JÁ CONCEDIDO. A pessoa
+    // ficava com acesso sem perfil, sem auditoria, e o convite entrava num laço
+    // — cada nova tentativa esbarrava em "e-mail já cadastrado", compensava e
+    // reabria de novo, para sempre.
+    //
+    // Por isso: se não conseguimos apagar a conta, o convite FICA reivindicado.
+    // Estado travado que grita no log é melhor do que estado que parece
+    // disponível e nunca funciona.
+    if (userIdCriado) {
+      const { error: erroDelete } = await db.auth.admin.deleteUser(userIdCriado);
+      if (erroDelete) {
+        console.error(
+          `[convite] COMPENSAÇÃO INCOMPLETA — conta ${userIdCriado} não pôde ser ` +
+            `removida (${erroDelete.message}). O convite ${convite.id} fica ` +
+            'reivindicado de propósito; é preciso intervenção manual.',
+        );
+        throw erro;
+      }
+    }
+
+    const { error: erroSoltar } = await db
+      .from('invitations')
+      .update({ aceito_em: null })
+      .eq('id', convite.id);
+    if (erroSoltar) {
+      console.error(
+        `[convite] convite ${convite.id} não pôde ser devolvido ao estado não ` +
+          `usado (${erroSoltar.message}).`,
+      );
+    }
+
     throw erro;
   }
 
-  const userId = userIdCriado;
-
-  await db.from('audit_log').insert({
-    actor_user_id: userId,
-    acao: 'convite_aceito',
-    recurso_tipo: 'invitation',
-    recurso_id: convite.id,
-    org_id: convite.org_id,
-    metadata: { papel_destino: convite.papel_destino },
-  });
-
-  return { userId };
+  return { userId: userIdCriado };
 }

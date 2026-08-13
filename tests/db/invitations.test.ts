@@ -236,6 +236,52 @@ describe('convites', () => {
     expect(aceitoEm).toBeNull();
   });
 
+  it('falha de auditoria não vira sucesso silencioso com papel concedido', async () => {
+    // `SECURITY_PRIVACY.md` lista mudança de papel como a primeira ação que o
+    // audit_log registra. Antes desta correção, as três escritas de auditoria
+    // do fluxo descartavam o `error`: com a auditoria indisponível, a pessoa
+    // recebia papel de plataforma, `aceitarConvite` devolvia sucesso, e não
+    // sobrava rastro nenhum de que o papel tinha sido concedido.
+    const admin = await createTestUser('admin-inv8@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'auditoria@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    try {
+      await withServiceRole(async (c) => {
+        await c.query('revoke insert on public.audit_log from service_role');
+      });
+
+      await expect(
+        aceitarConvite({ token, nome: 'Auditada', senha: 'senha-de-teste-123' }),
+      ).rejects.toThrow(/auditoria/i);
+
+      // E a compensação precisa ter desfeito tudo: sem conta órfã com papel
+      // concedido, e com o convite de volta ao estado utilizável.
+      const estado = await withServiceRole(async (c) => {
+        const u = await c.query<{ n: string }>(
+          `select count(*)::text as n from public.users where email = 'auditoria@exemplo.com'`,
+        );
+        const i = await c.query<{ aceito_em: string | null }>(
+          `select aceito_em from public.invitations where email = 'auditoria@exemplo.com'`,
+        );
+        return { contas: Number(u.rows[0]!.n), aceitoEm: i.rows[0]!.aceito_em };
+      });
+
+      expect(estado.contas).toBe(0);
+      expect(estado.aceitoEm).toBeNull();
+    } finally {
+      // Restaurar SEMPRE: a guarda de correspondência grant×política em
+      // rls-enabled.test.ts falha se este grant ficar para trás.
+      await withServiceRole(async (c) => {
+        await c.query('grant insert on public.audit_log to service_role');
+      });
+    }
+  });
+
   it('duas aceitações simultâneas do mesmo token criam UM acesso só', async () => {
     const admin = await createTestUser('admin-inv7@exemplo.com', { nome: 'Admin' });
     await promoverAdmin(admin.id);
