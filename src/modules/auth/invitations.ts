@@ -49,13 +49,32 @@ function hashToken(token: string): string {
 export async function criarConvite(
   ctx: AuthContext,
   input: { email: string; papelDestino: 'owner' | 'advisor'; orgId?: string },
-): Promise<{ url: string }> {
+): Promise<{ url: string; emailEnviado: boolean }> {
   if (ctx.role !== 'admin') {
     throw new Error('Sem permissão para criar convites.');
   }
 
   const dados = criarSchema.parse(input);
   const db = createAdminClient();
+
+  // Recusar AQUI o e-mail que já tem conta, em vez de deixar o aceite falhar.
+  // Sem isto, o convite é criado e enviado normalmente, e é a pessoa convidada
+  // quem descobre o problema: ela clica no link, preenche o formulário, e lê
+  // "Tente novamente em instantes" — uma frase que promete conserto para uma
+  // condição permanente, e que ela vai obedecer indefinidamente. É a mesma
+  // armadilha que o teto de 72 na senha, logo acima, existe para evitar.
+  //
+  // O erro é da facilitadora e o custo estava caindo em quem foi convidado.
+  // Melhor errar na cara de quem pode corrigir.
+  const { data: contaExistente } = await db
+    .from('users')
+    .select('id')
+    .eq('email', dados.email)
+    .maybeSingle();
+
+  if (contaExistente) {
+    throw new Error(`Já existe uma conta com o e-mail ${dados.email}.`);
+  }
 
   const token = randomBytes(32).toString('base64url');
   const expiraEm = new Date(Date.now() + VALIDADE_DIAS * 24 * 60 * 60 * 1000);
@@ -100,18 +119,30 @@ export async function criarConvite(
     throw new Error(`Falha ao registrar a auditoria do convite: ${erroAuditoria.message}`);
   }
 
-  await enviarEmail({
-    para: dados.email,
-    assunto: 'Seu acesso à Sintera',
-    html: `
+  // Uma falha de envio NÃO pode derrubar esta função. O convite já existe e é
+  // válido, mas o token só existe aqui: o banco guarda apenas o hash. Se
+  // deixássemos a exceção subir, a URL morreria com ela, e o único recurso da
+  // facilitadora seria criar um segundo convite para o mesmo endereço.
+  // Devolvemos o link e contamos que o e-mail não saiu — ela copia e manda pelo
+  // caminho que quiser.
+  let emailEnviado = true;
+  try {
+    await enviarEmail({
+      para: dados.email,
+      assunto: 'Seu acesso à Sintera',
+      html: `
       <p>Olá,</p>
       <p>Você foi convidada(o) para a Sintera. Clique no link abaixo para criar sua senha e entrar:</p>
       <p><a href="${url}">${url}</a></p>
       <p>O link vale por ${VALIDADE_DIAS} dias.</p>
     `,
-  });
+    });
+  } catch (erroEmail) {
+    emailEnviado = false;
+    console.error(`[convite] convite ${data.id} criado, mas o e-mail falhou:`, erroEmail);
+  }
 
-  return { url };
+  return { url, emailEnviado };
 }
 
 export async function aceitarConvite(input: {
@@ -167,6 +198,10 @@ export async function aceitarConvite(input: {
   if (!reivindicado) throw new Error('Convite inválido ou expirado.');
 
   let userIdCriado: string | null = null;
+  // Depois da finalização, o convite passa a poder ter sido oferecido à admin
+  // como "já aceito". Ver a compensação lá embaixo: a partir daqui, reabrir
+  // deixa de ser gentileza e vira ressurreição de credencial.
+  let finalizou = false;
 
   try {
     const { data: criado, error: erroAuth } = await db.auth.admin.createUser({
@@ -221,6 +256,7 @@ export async function aceitarConvite(input: {
       .maybeSingle();
 
     if (!finalizado) throw new Error('Convite inválido ou expirado.');
+    finalizou = true;
 
     // A auditoria fica DENTRO do try. `SECURITY_PRIVACY.md` lista mudança de
     // papel como a primeira ação que o audit_log registra — conceder papel de
@@ -265,18 +301,39 @@ export async function aceitarConvite(input: {
       }
     }
 
-    // Solta APENAS a reivindicação, e nunca `revogado_em`. Se a admin revogou
-    // durante a janela, a revogação dela sobrevive a esta compensação — era
-    // exatamente isso que quebrava antes da migration 0006, quando as duas
-    // coisas moravam na mesma coluna. `aceito_em` também não é tocado: se
-    // chegamos aqui depois da finalização, quem falhou foi a auditoria, e
-    // desfazer o aceite é o comportamento correto — mas então ele é desfeito
-    // pela linha abaixo junto com a reivindicação.
+    // DEPOIS DA FINALIZAÇÃO, NÃO SE REABRE. Aqui só chega quem falhou na
+    // auditoria, e nesse ponto `aceito_em` já está gravado há alguns
+    // milissegundos — tempo suficiente para a admin ter clicado em Revogar e
+    // ter lido "já aceito". Se reabríssemos, aquela recusa viraria mentira e o
+    // token voltaria a conceder papel de plataforma: exatamente o defeito que
+    // a migration 0006 diz ter eliminado, só que por uma janela mais estreita.
+    // Estreitar não é fechar.
+    //
+    // Então o convite fica CONSUMIDO e inerte. A conta foi apagada logo acima,
+    // ninguém entra com aquele link, e a admin emite outro. O princípio é o
+    // mesmo do ramo do `deleteUser`: entre um estado travado que grita no log e
+    // um estado que parece disponível, o travado é sempre o certo. Errar para o
+    // lado da credencial viva não é opção.
+    if (finalizou) {
+      console.error(
+        `[convite] convite ${convite.id} permanece CONSUMIDO de propósito: a ` +
+          'auditoria falhou depois da finalização, e reabri-lo ressuscitaria um ' +
+          'link que já pode ter sido recusado à admin como "já aceito". ' +
+          'Emita um convite novo.',
+      );
+      throw erro;
+    }
+
+    // Antes da finalização, reabrir é seguro e desejável: uma falha transitória
+    // não pode queimar o único link que a pessoa tem. Solta APENAS a
+    // reivindicação, nunca `revogado_em` — se a admin revogou durante a janela,
+    // a revogação dela sobrevive a esta compensação.
     const { error: erroSoltar } = await db
       .from('invitations')
-      .update({ reivindicado_em: null, aceito_em: null })
+      .update({ reivindicado_em: null })
       .eq('id', convite.id)
-      .is('revogado_em', null);
+      .is('revogado_em', null)
+      .is('aceito_em', null);
     if (erroSoltar) {
       console.error(
         `[convite] convite ${convite.id} não pôde ser devolvido ao estado não ` +
@@ -336,9 +393,19 @@ export async function revogarConvite(
     throw new Error('Convite não encontrado, já aceito ou já revogado.');
   }
 
-  // Auditoria VERIFICADA — mesma regra da Tarefa 7: revogar um convite (que
-  // concederia papel de plataforma) sem deixar rastro é falha, não sucesso.
-  // Se a auditoria falhar, desfaz a revogação em vez de devolver sucesso.
+  // Auditoria VERIFICADA — mesma regra do resto do arquivo: revogar um convite
+  // que concederia papel de plataforma sem deixar rastro não é sucesso.
+  //
+  // Mas AQUI a compensação não pode ser desfazer. Uma versão anterior fazia
+  // isso, e era o único ponto do arquivo que errava para o lado da credencial
+  // VIVA: a facilitadora digita o e-mail errado num convite de empresário —
+  // o caso que docs/BACKLOG.md aponta como o mais provável de todos —, clica
+  // em Revogar, a auditoria está momentaneamente fora, e o link volta a valer
+  // pelos 7 dias restantes. Se a falha de auditoria for persistente, aquele
+  // convite não pode mais ser revogado nunca.
+  //
+  // Então a revogação FICA de pé, e a mensagem diz a verdade em vez de fingir
+  // que nada aconteceu. Inerte sempre ganha de vivo.
   const { error: erroAuditoria } = await db.from('audit_log').insert({
     actor_user_id: ctx.userId,
     acao: 'convite_revogado',
@@ -349,12 +416,13 @@ export async function revogarConvite(
   });
 
   if (erroAuditoria) {
-    await db
-      .from('invitations')
-      .update({ revogado_em: null, revogado_por: null })
-      .eq('id', revogado.id);
+    console.error(
+      `[convite] convite ${revogado.id} foi revogado, mas a auditoria falhou ` +
+        `(${erroAuditoria.message}). A revogação permanece de pé de propósito.`,
+    );
     throw new Error(
-      `Falha ao registrar a auditoria da revogação: ${erroAuditoria.message}`,
+      'O convite FOI revogado e o link já não vale — mas o registro de ' +
+        'auditoria falhou. Avise quem cuida do sistema.',
     );
   }
 }
@@ -366,6 +434,7 @@ export type Convite = {
   orgId: string | null;
   orgNome: string | null;
   expiraEm: string;
+  reivindicadoEm: string | null;
   aceitoEm: string | null;
   revogadoEm: string | null;
   criadoEm: string;
@@ -383,7 +452,7 @@ export async function listarConvites(ctx: AuthContext): Promise<Convite[]> {
   const { data, error } = await supabase
     .from('invitations')
     .select(
-      'id, email, papel_destino, org_id, expira_em, aceito_em, revogado_em, created_at, organizations(nome)',
+      'id, email, papel_destino, org_id, expira_em, reivindicado_em, aceito_em, revogado_em, created_at, organizations(nome)',
     )
     .order('created_at', { ascending: false });
 
@@ -403,6 +472,7 @@ export async function listarConvites(ctx: AuthContext): Promise<Convite[]> {
       orgId: c.org_id as string | null,
       orgNome,
       expiraEm: c.expira_em as string,
+      reivindicadoEm: c.reivindicado_em as string | null,
       aceitoEm: c.aceito_em as string | null,
       revogadoEm: c.revogado_em as string | null,
       criadoEm: c.created_at as string,

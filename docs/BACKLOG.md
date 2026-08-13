@@ -159,25 +159,18 @@ formulário: senha errada não cria sessão, `sair()` limpa o cookie.
 **Condição de pagamento.** Junto com os testes de fumaça da Camada 4, antes do
 piloto.
 
-### 2026-08-13 — não existe revogação de convite
+### ~~2026-08-13 — não existe revogação de convite~~ — PAGA no mesmo dia
 
-**O que é.** `criarConvite` emite um link que vale 7 dias e concede papel de
-plataforma a quem o abrir. Não existe `revogarConvite`, nem tela, nem qualquer
-caminho pela aplicação para cancelar um convite já enviado. O único recurso é
-`update`/`delete` manual no banco.
+**O que era.** `criarConvite` emitia um link de 7 dias que concede papel de
+plataforma, e não havia como cancelá-lo pela aplicação. O risco não era ataque:
+era a facilitadora digitar o e-mail errado num convite de empresário, deixando
+uma credencial viva apontando para uma organização real na caixa de alguém
+desconhecido.
 
-**Por que importa mais do que parece.** O erro mais provável deste fluxo na vida
-real não é ataque: é a facilitadora digitar o e-mail errado num convite de
-`owner`. Isso põe uma credencial viva por 7 dias, apontando para uma organização
-real, na caixa de entrada de uma pessoa desconhecida — que basta clicar para
-virar dona daquela organização no sistema.
-
-**Por que aceitamos por ora.** No piloto os convites são pouquíssimos e a
-facilitadora conhece cada participante; e o caminho manual existe. Fechar bem
-exige a tela de administração, que é a decisão de escopo registrada abaixo.
-
-**Condição de pagamento.** Junto da tela de administração, e obrigatoriamente
-antes do primeiro convite enviado a alguém que não seja a própria fundadora.
+**Como foi paga.** A fundadora autorizou a Tarefa 7b no mesmo dia. Migration
+0005 (`revogado_em`, `revogado_por`), `revogarConvite`, e o botão na tela de
+administração. A dívida durou horas, não semanas — mantida aqui riscada porque
+`DECISIONS.md` diz que decisão revertida não se apaga, se marca.
 
 ### 2026-08-13 — o token do convite viaja no caminho da URL
 

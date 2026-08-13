@@ -212,30 +212,32 @@ describe('convites', () => {
     ]);
   });
 
-  it('convite para e-mail que já tem conta falha e NÃO queima o convite', async () => {
+  it('recusa convidar um e-mail que já tem conta, na hora da criação', async () => {
+    // Antes, o convite era criado e enviado normalmente, e quem descobria o
+    // problema era a pessoa convidada: ela clicava no link, preenchia o
+    // formulário, e lia "Tente novamente em instantes" — uma frase que promete
+    // conserto para uma condição permanente. Cada tentativa reabria o convite,
+    // e o ciclo não terminava nunca. O erro é de quem convida; o custo caía em
+    // quem foi convidado. Agora falha na cara de quem pode corrigir.
     const admin = await createTestUser('admin-inv6@exemplo.com', { nome: 'Admin' });
     await promoverAdmin(admin.id);
     await createTestUser('jaexiste@exemplo.com', { nome: 'Já Existe' });
 
-    const { url } = await criarConvite(ctxAdmin(admin.id), {
-      email: 'jaexiste@exemplo.com',
-      papelDestino: 'advisor',
-    });
-    const token = url.split('/').pop()!;
-
     await expect(
-      aceitarConvite({ token, nome: 'Tentativa', senha: 'senha-de-teste-123' }),
-    ).rejects.toThrow(/não foi possível criar o acesso/i);
+      criarConvite(ctxAdmin(admin.id), {
+        email: 'jaexiste@exemplo.com',
+        papelDestino: 'advisor',
+      }),
+    ).rejects.toThrow(/já existe uma conta/i);
 
-    // A compensação precisa ter devolvido o convite: uma falha aqui não pode
-    // deixar a pessoa sem link e sem recurso.
-    const aceitoEm = await withServiceRole(async (c) => {
-      const { rows } = await c.query<{ aceito_em: string | null }>(
-        `select aceito_em from public.invitations where email = 'jaexiste@exemplo.com'`,
+    // E nenhum convite fantasma ficou no banco para confundir a tela depois.
+    const convites = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.invitations where email = 'jaexiste@exemplo.com'`,
       );
-      return rows[0]!.aceito_em;
+      return Number(rows[0]!.n);
     });
-    expect(aceitoEm).toBeNull();
+    expect(convites).toBe(0);
   });
 
   it('falha de auditoria não vira sucesso silencioso com papel concedido', async () => {
@@ -261,8 +263,6 @@ describe('convites', () => {
         aceitarConvite({ token, nome: 'Auditada', senha: 'senha-de-teste-123' }),
       ).rejects.toThrow(/auditoria/i);
 
-      // E a compensação precisa ter desfeito tudo: sem conta órfã com papel
-      // concedido, e com o convite de volta ao estado utilizável.
       const estado = await withServiceRole(async (c) => {
         const u = await c.query<{ n: string }>(
           `select count(*)::text as n from public.users where email = 'auditoria@exemplo.com'`,
@@ -273,8 +273,16 @@ describe('convites', () => {
         return { contas: Number(u.rows[0]!.n), aceitoEm: i.rows[0]!.aceito_em };
       });
 
+      // Nenhuma conta órfã com papel concedido às escuras.
       expect(estado.contas).toBe(0);
-      expect(estado.aceitoEm).toBeNull();
+
+      // E o convite fica CONSUMIDO, não reaberto — mudança da revisão de
+      // branch. A auditoria falha DEPOIS da finalização, e nesse ponto a admin
+      // já pode ter clicado em Revogar e lido "já aceito". Reabrir tornaria
+      // aquela recusa mentira e devolveria um link vivo. Entre um convite
+      // inerte e uma credencial ressuscitada, o inerte ganha sempre: a conta
+      // foi apagada, ninguém entra, e a admin emite outro convite.
+      expect(estado.aceitoEm).not.toBeNull();
     } finally {
       // Restaurar SEMPRE: a guarda de correspondência grant×política em
       // rls-enabled.test.ts falha se este grant ficar para trás.
@@ -455,10 +463,6 @@ describe('convites', () => {
     const admin = await createTestUser('admin-inv9@exemplo.com', { nome: 'Admin' });
     await promoverAdmin(admin.id);
 
-    // Convite para e-mail que JÁ TEM CONTA: o aceite reivindica e falha sempre,
-    // de forma determinística. É o gatilho mais provável na vida real, não um
-    // caso exótico — basta convidar alguém que já entrou uma vez.
-    await createTestUser('javem@exemplo.com', { nome: 'Já Vem' });
     const { url } = await criarConvite(ctxAdmin(admin.id), {
       email: 'javem@exemplo.com',
       papelDestino: 'advisor',
@@ -484,20 +488,18 @@ describe('convites', () => {
     // A revogação precisa PASSAR. Antes da correção, lançava aqui.
     await revogarConvite(ctxAdmin(admin.id), { conviteId });
 
-    // O aceite em voo falha e compensa, soltando só a reivindicação.
+    // O aceite em voo falha e compensa, soltando só a reivindicação. A cláusula
+    // `revogado_em is null` é a da compensação real: é ela que faz a revogação
+    // sobreviver a este passo.
     await withServiceRole(async (c) => {
       await c.query(
-        `update public.invitations set reivindicado_em = null, aceito_em = null
-          where id = $1 and revogado_em is null`,
+        `update public.invitations set reivindicado_em = null
+          where id = $1 and revogado_em is null and aceito_em is null`,
         [conviteId],
       );
     });
 
-    // Some o obstáculo que fazia o aceite falhar, e o token é usado de novo.
-    await withServiceRole(async (c) => {
-      await c.query(`delete from auth.users where email = 'javem@exemplo.com'`);
-    });
-
+    // E então alguém usa o token de novo.
     await expect(
       aceitarConvite({ token, nome: 'Intrusa', senha: 'senha-de-teste-123' }),
     ).rejects.toThrow(/inválido|expirado/i);

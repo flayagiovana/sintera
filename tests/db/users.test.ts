@@ -98,8 +98,18 @@ describe('users e org_members', () => {
   it('impede o usuário de alterar o próprio papel de plataforma', async () => {
     const ana = await createTestUser('ana3@exemplo.com', { nome: 'Ana' });
 
-    // A cláusula `with check` da política faz o Postgres rejeitar a escrita,
-    // em vez de silenciosamente ignorá-la.
+    // Quem recusa aqui, na prática, é o GRANT POR COLUNA — `authenticated` só
+    // tem `update (nome)`, então a escrita morre com `permission denied for
+    // table users` antes de qualquer política ser consultada. Verificado contra
+    // o banco: a cláusula `with check (papel_plataforma = platform_role())` de
+    // `users_atualiza_proprio_sem_papel` existe e está correta, mas nenhum
+    // teste chega a exercitá-la — ela é a segunda tranca de uma porta que a
+    // primeira já fecha.
+    //
+    // A asserção aceita as duas mensagens de propósito: ela afirma o
+    // RESULTADO (a escrita é recusada), não qual camada recusou. Se um dia
+    // alguém conceder `update (papel_plataforma)`, este teste continua válido
+    // e passa a medir a política — que é o desenho, não um acidente.
     await expect(
       asUser(ana.id, async (c) => {
         await c.query(

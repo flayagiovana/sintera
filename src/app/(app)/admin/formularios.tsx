@@ -125,12 +125,19 @@ export function FormularioConvite({ organizacoes }: { organizacoes: Org[] }) {
   );
 }
 
-type EstadoConvite = 'pendente' | 'aceito' | 'revogado' | 'expirado';
+type EstadoConvite = 'pendente' | 'em_uso' | 'aceito' | 'revogado' | 'expirado';
 
 function estadoDoConvite(c: Convite): EstadoConvite {
   if (c.aceitoEm) return 'aceito';
   if (c.revogadoEm) return 'revogado';
   if (new Date(c.expiraEm).getTime() < Date.now()) return 'expirado';
+  // Reivindicado e não aceito: alguém abriu o link e está preenchendo o
+  // formulário agora — ou uma tentativa falhou e travou o convite (ver o ramo
+  // "COMPENSAÇÃO INCOMPLETA" em src/modules/auth/invitations.ts). Sem este
+  // estado, um convite travado para sempre aparecia aqui como "Pendente",
+  // idêntico a um que ainda funciona: o log gritava e a única tela que alguém
+  // olha não dizia nada. Continua revogável de propósito.
+  if (c.reivindicadoEm) return 'em_uso';
   return 'pendente';
 }
 
@@ -140,6 +147,8 @@ function rotuloPapel(papel: Convite['papelDestino']): string {
 
 function rotuloEstado(estado: EstadoConvite): string {
   switch (estado) {
+    case 'em_uso':
+      return 'Em uso agora';
     case 'aceito':
       return 'Aceito';
     case 'revogado':
@@ -152,8 +161,12 @@ function rotuloEstado(estado: EstadoConvite): string {
 }
 
 export function ListaConvites({ convites }: { convites: Convite[] }) {
-  const pendentes = convites.filter((c) => estadoDoConvite(c) === 'pendente');
-  const resolvidos = convites.filter((c) => estadoDoConvite(c) !== 'pendente');
+  // 'em_uso' fica com os pendentes, e não com os resolvidos, porque ainda pode
+  // (e às vezes precisa) ser revogado: a revogação vence um aceite em voo, e é
+  // o único jeito de destravar um convite que ficou preso.
+  const aberto = (c: Convite) => ['pendente', 'em_uso'].includes(estadoDoConvite(c));
+  const pendentes = convites.filter(aberto);
+  const resolvidos = convites.filter((c) => !aberto(c));
 
   return (
     <div className="flex flex-col gap-6">
