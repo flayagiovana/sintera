@@ -72,7 +72,21 @@ describe('contexto de autorização', () => {
       password: 'senha-de-teste-123',
     });
 
-    expect(error).not.toBeNull();
+    // Afirmar só "deu erro" deixaria este teste passar por motivo ERRADO: um
+    // 429 de excesso de tentativas, ou o serviço de auth fora do ar, também
+    // devolvem erro — e o cadastro poderia estar aberto o tempo todo. Num
+    // teste de segurança, falso verde é pior do que teste nenhum.
+    expect(error?.code).toBe('signup_disabled');
+    expect(data.session).toBeNull();
+  });
+
+  it('recusa login anônimo', async () => {
+    // `enable_anonymous_sign_ins` é a única trava independente do
+    // `enable_signup` global: desligar o cadastro NÃO a desliga. Sem esta
+    // linha, alguém pode ligá-la e nada acusa.
+    const { data, error } = await clienteAnonimo().auth.signInAnonymously();
+
+    expect(error?.code).toBe('anonymous_provider_disabled');
     expect(data.session).toBeNull();
   });
 
