@@ -601,13 +601,19 @@ describe('isolamento entre organizações', () => {
   // exatamente quais linhas o UPDATE tocou. Isso está ERRADO — `returning`
   // REFERENCIA a coluna devolvida, e por isso, pela mesma regra do
   // PostgreSQL citada acima, reintroduz a avaliação da política de SELECT
-  // exatamente como um `where` faria. Verificado em `psql`: com a política
-  // quebrada (usando `or platform_role() = 'owner'`), `update ... returning
-  // user_id` devolvia SÓ a própria linha (a política de SELECT escondia as
-  // demais do resultado), enquanto o `update` SEM `returning` e SEM `where`
-  // — a forma que este teste realmente precisa — tocava as 4 linhas da
-  // tabela. Um teste com `returning` teria ficado verde com a política
-  // quebrada: o mesmo tipo de falso-negativo que esta rodada existe para
+  // exatamente como um `where` faria. E atenção ao mecanismo, porque é
+  // contraintuitivo: a política de SELECT reintroduzida por `returning` NÃO
+  // esconde do resultado linhas que já foram escritas — ela restringe quais
+  // linhas são CANDIDATAS à escrita, igualzinho a um `where`. Verificado em
+  // `psql` contra este banco, numa tabela de sondagem com `select using
+  // (dono = <eu>)` e `update using (true)`, três linhas, uma minha:
+  // `update probe set txt='X' returning id` devolveu `UPDATE 1` e as duas
+  // linhas alheias permaneceram intactas; o MESMO update sem `returning`
+  // devolveu `UPDATE 3` e reescreveu as três. Ou seja: um teste com
+  // `returning` teria ficado verde com a política quebrada — não porque a
+  // escrita indevida tivesse acontecido escondida, mas porque o `returning`
+  // teria impedido a escrita indevida que o comando real, sem `returning`,
+  // faz. O falso-negativo é o mesmo tipo que esta rodada existe para
   // eliminar. Por isso os três testes abaixo usam UPDATE cru — nenhum
   // `where`, nenhum `returning`, nenhuma coluna do lado direito de um SET —
   // e leem o resultado por duas vias: `rowCount` (contagem exata das linhas
@@ -621,6 +627,13 @@ describe('isolamento entre organizações', () => {
   // tenha a política funcionado ou não, e a confirmação seria vazia por
   // construção. Ler dentro da mesma transação, antes do rollback, é a única
   // forma de observar o que o UPDATE realmente tocou.
+  //
+  // CUIDADO AO COPIAR ESTE PADRÃO: depois do `reset role`, a conexão é
+  // superusuário e a RLS está DESLIGADA. Nada que dependa de RLS pode vir
+  // depois dessa chamada — uma asserção colocada ali passaria por construção,
+  // verde e vazia. Nos três testes abaixo o `reset role` é sempre a penúltima
+  // instrução, depois de o `rowCount` já ter sido capturado, e o que vem
+  // depois é uma leitura que falha alto se algo estiver errado.
   //
   // Cada teste abaixo usa um ator com papel_plataforma = 'owner' — o cliente
   // comum, não um admin. Dois dos três testes acima usam ator admin, e
@@ -708,8 +721,8 @@ describe('isolamento entre organizações', () => {
 
     await withServiceRole(async (c) => {
       await c.query(
-        `insert into public.advisor_profiles (user_id, nome_publico)
-         values ($1, 'Perfil de Joana'), ($2, 'Perfil de Karla')`,
+        `insert into public.advisor_profiles (user_id, nome_publico, bio)
+         values ($1, 'Perfil de Joana', 'Bio de Joana'), ($2, 'Perfil de Karla', 'Bio de Karla')`,
         [joana.id, karla.id],
       );
     });
@@ -723,17 +736,24 @@ describe('isolamento entre organizações', () => {
     });
     expect(visivel).toBe(1);
 
-    const { rowCount, nomePublicoKarla } = await asUser(joana.id, async (c) => {
-      const upd = await c.query(`update public.advisor_profiles set nome_publico = 'sequestrado'`);
+    // As DUAS colunas com grant de escrita são atacadas no mesmo comando:
+    // `authenticated` tem `update (nome_publico, bio)` em advisor_profiles, e
+    // um teste que só escrevesse nome_publico deixaria `bio` afirmada no
+    // grant (access-tables.test.ts) mas nunca exercida sob RLS.
+    const { rowCount, karla: alheia } = await asUser(joana.id, async (c) => {
+      const upd = await c.query(
+        `update public.advisor_profiles set nome_publico = 'sequestrado', bio = 'sequestrada'`,
+      );
       await c.query('reset role');
-      const { rows } = await c.query<{ nome_publico: string }>(
-        `select nome_publico from public.advisor_profiles where user_id = $1`,
+      const { rows } = await c.query<{ nome_publico: string; bio: string }>(
+        `select nome_publico, bio from public.advisor_profiles where user_id = $1`,
         [karla.id],
       );
-      return { rowCount: upd.rowCount, nomePublicoKarla: rows[0]!.nome_publico };
+      return { rowCount: upd.rowCount, karla: rows[0]! };
     });
 
     expect(rowCount).toBe(1);
-    expect(nomePublicoKarla).toBe('Perfil de Karla');
+    expect(alheia.nome_publico).toBe('Perfil de Karla');
+    expect(alheia.bio).toBe('Bio de Karla');
   });
 });

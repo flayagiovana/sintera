@@ -213,6 +213,20 @@ describe('guarda de RLS', () => {
   // livre: nada ali verifica que a "verificação dedicada" declarada de fato
   // exista. Esta guarda fecha essa lacuna no catálogo, não na classificação.
   //
+  // LIMITE DESTA GUARDA, medido no catálogo e registrado para que ninguém a
+  // trate como cobertura de "política permissiva" em geral: ela compara o
+  // texto normalizado por `pg_policies` com a string `'true'`, e portanto pega
+  // só a forma literal. Pega `using (true)`, `for all using (true) with check
+  // (true)` e a política sem cláusula `TO` (roles `{public}`, que inclui
+  // `authenticated`). NÃO pega equivalentes semânticas: `1=1`, `(select
+  // true)`, `true or false`, `auth.uid() is not null`. O valor é estreito de
+  // propósito — `using (true)` literal é exatamente o que o template do
+  // dashboard do Supabase gera e o que uma cópia de tutorial produz, ou seja,
+  // a forma de maior probabilidade real. As equivalentes que abrem a tabela a
+  // qualquer autenticado seriam pegas hoje pelas varreduras de `org_id` e
+  // `user_id` de tests/db/isolation.test.ts — exceto numa tabela classificada
+  // como "dedicado" no `EIXO_DE_ISOLAMENTO`, que é o resíduo conhecido.
+  //
   // Allowlist deliberadamente vazia. Entrar nela é declarar por escrito que a
   // tabela não contém dado de cliente algum — nenhuma tabela do schema atual
   // se qualifica.
