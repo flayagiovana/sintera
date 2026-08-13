@@ -3670,10 +3670,96 @@ Expected: **404**.
 **Files:**
 - Create: `tests/security/admin-import.test.ts`
 - Create: `scripts/check-bundle-secrets.mjs`
+- **Modify (emenda): `eslint.config.mjs`** — a regra que a documentação já promete.
+- **Modify (emenda): `src/db/admin.ts`, `src/lib/env.server.ts`** — `import 'server-only'`.
+- **Modify (emenda): `package.json`** — dependência `server-only`.
 
 **Interfaces:**
 - Consumes: a árvore de arquivos de `src/` e a saída de build em `.next/`.
-- Produces: nenhum artefato de produção. Produz os dois testes que sustentam as regras globais "service_role em um lugar só" e "nenhum segredo no navegador".
+- Produces: nenhum artefato de produção. Produz as guardas que sustentam as regras globais "service_role em um lugar só" e "nenhum segredo no navegador".
+
+---
+
+### Emenda: são TRÊS guardas, não uma, e elas pegam coisas diferentes
+
+O plano original tinha só o teste de regex. Ele é útil e legível, mas sozinho
+deixa dois buracos, e a revisão da branch mostrou que a documentação já afirma
+uma guarda que não existe.
+
+**1. `import 'server-only'` — a única guarda transitiva.** O teste de regex só
+enxerga import DIRETO. Um componente `'use client'` que importe um módulo que
+importe `@/lib/env.server` passa despercebido. A revisão da Tarefa 6 provou que
+isso compila hoje sem erro nem aviso: o módulo de env atravessa para o bundle do
+navegador, e o que salva é acidente de plataforma — só `NEXT_PUBLIC_*` é
+inlinado, então `parseEnv` lança em runtime em vez de vazar. Depender disso é
+depender de sorte. `server-only` transforma a quebra silenciosa em falha de
+build, e é o bundler quem resolve o grafo inteiro.
+
+**2. Regra de ESLint — porque `CLAUDE.md` e `docs/SECURITY_PRIVACY.md` dizem
+"Uso fora dali é erro de lint".** Hoje isso é falso, e documento que mente é
+pior que documento omisso. A regra dá o retorno na hora, no editor, em vez de
+só na suíte.
+
+**3. O teste de regex — a allowlist explícita e legível.** É o único dos três
+que registra POR ESCRITO quais módulos podem ignorar a RLS, e que quebra quando
+a lista diverge da realidade.
+
+- [ ] **Step 0 (emenda): `server-only`**
+
+```bash
+npm install server-only
+```
+
+Acrescentar `import 'server-only';` como PRIMEIRA linha de `src/db/admin.ts` e
+`src/lib/env.server.ts`, com um comentário de uma linha dizendo o que é.
+
+**VERIFICAR RODANDO, não assumir:** `tests/db/invitations.test.ts` importa
+`@/modules/auth/invitations`, que importa `@/db/admin`. Se `server-only` quebrar
+sob o Vitest, a suíte inteira cai. Rode `npm test` logo depois de instalar. Se
+quebrar, **pare e me diga** — a saída provavelmente é configurar a condição de
+resolução no `vitest.config.ts`, não remover a guarda.
+
+**Prova de que a guarda funciona:** crie um componente `'use client'` temporário
+que importe `@/lib/env.server` e rode `npm run build`. Antes desta emenda isso
+compilava com sucesso. Expected agora: build FALHA. Apague o arquivo e confirme
+que volta a compilar. Cole as duas saídas no relatório.
+
+- [ ] **Step 0b (emenda): a regra de ESLint**
+
+Em `eslint.config.mjs`, depois dos presets do Next:
+
+```js
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    // Os únicos módulos autorizados a instanciar o cliente que ignora RLS.
+    // Esta lista e a de tests/security/admin-import.test.ts precisam contar a
+    // mesma história — o teste da allowlist quebra se divergirem da realidade.
+    ignores: [
+      'src/db/admin.ts',
+      'src/modules/admin/organizations.ts',
+      'src/modules/auth/invitations.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@/db/admin',
+              message:
+                'service_role ignora RLS. Só src/db/admin.ts e os módulos da ' +
+                'allowlist podem importar daqui — ver tests/security/admin-import.test.ts.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+```
+
+**Prova:** acrescente `import { createAdminClient } from '@/db/admin';` ao topo
+de `src/app/(app)/inicio/page.tsx`, rode `npm run lint`, confirme o erro, e
+remova. Cole a saída real.
 
 - [ ] **Step 1: Escrever o teste de restrição de import**
 
@@ -3719,7 +3805,14 @@ describe('restrição do cliente service_role', () => {
     const infratores: string[] = [];
     for (const arquivo of arquivos) {
       const conteudo = await readFile(arquivo, 'utf8');
-      const importa = /from\s+['"](@\/db\/admin|.*\/db\/admin)['"]/.test(conteudo);
+      // Emenda: `from '...'` não é a única forma de importar. `await
+      // import('@/db/admin')` e `require('@/db/admin')` escapavam da versão
+      // original — e import dinâmico é justamente o que alguém escreve quando
+      // o import estático está dando erro de lint.
+      const importa =
+        /from\s+['"](@\/db\/admin|.*\/db\/admin)['"]/.test(conteudo) ||
+        /\bimport\s*\(\s*['"](@\/db\/admin|.*\/db\/admin)['"]/.test(conteudo) ||
+        /\brequire\s*\(\s*['"](@\/db\/admin|.*\/db\/admin)['"]/.test(conteudo);
       if (!importa) continue;
 
       const rel = relative(RAIZ, arquivo).split(sep).join('/');
@@ -3879,7 +3972,23 @@ Expected: FAIL — `SEGREDO VAZADO PARA O BUILD: SUPABASE_SERVICE_ROLE_KEY em .n
 **Remover as duas linhas de `login/page.tsx`**, rodar `npm run build` e o scanner de novo.
 Expected: OK
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 6b (emenda): deixar claro que o critério da Fase 0 AINDA NÃO está cumprido**
+
+O critério diz *"Nenhum segredo no bundle do navegador; **o build falha se
+houver**"*. Depois desta tarefa, o scanner existe e funciona — mas
+`npm run build` sozinho não o executa, e um `postbuild` local falharia por
+falta das variáveis no ambiente do script (o Next carrega `.env.local` para a
+aplicação, não para scripts de npm).
+
+Portanto: **quem cumpre o critério é a Tarefa 9**, ligando `check:secrets` ao CI,
+onde os segredos existem no ambiente. Registre isso no relatório e não declare o
+critério cumprido aqui. Se a Tarefa 9 esquecer, a Fase 0 fecha com um item de
+aceite falso — que é exatamente o tipo de coisa que esta tarefa existe para
+impedir.
+
+- [ ] **Step 7: Rodar tudo e commitar**
+
+`npm run lint && npm run typecheck && npm run test && npm run build` — os quatro.
 
 ```bash
 git add -A
