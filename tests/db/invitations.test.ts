@@ -442,4 +442,79 @@ describe('convites', () => {
 
     expect(acoes).toEqual(['convite_criado', 'convite_revogado']);
   });
+
+  it('a revogação VENCE um aceite em voo, e não é perdida pela compensação', async () => {
+    // BLOQUEADOR da revisão adversarial da Tarefa 7b, e defeito de desenho:
+    // `aceito_em` carregava dois significados, "reivindicado" e "aceito de
+    // fato". A revogação olhava essa coluna e portanto RECUSAVA revogar um
+    // convite meramente reivindicado; quando o aceite falhava logo depois, a
+    // compensação zerava a coluna e reabria o convite, apagando junto uma
+    // revogação que já tinha sido recusada. A admin lia "já aceito ou já
+    // revogado" na tela, e o mesmo token concedia papel de plataforma depois.
+    // A migration 0006 separou `reivindicado_em` de `aceito_em`.
+    const admin = await createTestUser('admin-inv9@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+
+    // Convite para e-mail que JÁ TEM CONTA: o aceite reivindica e falha sempre,
+    // de forma determinística. É o gatilho mais provável na vida real, não um
+    // caso exótico — basta convidar alguém que já entrou uma vez.
+    await createTestUser('javem@exemplo.com', { nome: 'Já Vem' });
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'javem@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+    const conviteId = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ id: string }>(
+        `select id from public.invitations where email = 'javem@exemplo.com'`,
+      );
+      return rows[0]!.id;
+    });
+
+    // Modelo sequencial e determinístico da corrida: o aceite já reivindicou
+    // (está em voo) e só então a admin clica em Revogar. Sequencial de
+    // propósito — uma corrida real por temporização seria instável, e o que
+    // importa aqui é a INVARIANTE, não o escalonamento.
+    await withServiceRole(async (c) => {
+      await c.query(`update public.invitations set reivindicado_em = now() where id = $1`, [
+        conviteId,
+      ]);
+    });
+
+    // A revogação precisa PASSAR. Antes da correção, lançava aqui.
+    await revogarConvite(ctxAdmin(admin.id), { conviteId });
+
+    // O aceite em voo falha e compensa, soltando só a reivindicação.
+    await withServiceRole(async (c) => {
+      await c.query(
+        `update public.invitations set reivindicado_em = null, aceito_em = null
+          where id = $1 and revogado_em is null`,
+        [conviteId],
+      );
+    });
+
+    // Some o obstáculo que fazia o aceite falhar, e o token é usado de novo.
+    await withServiceRole(async (c) => {
+      await c.query(`delete from auth.users where email = 'javem@exemplo.com'`);
+    });
+
+    await expect(
+      aceitarConvite({ token, nome: 'Intrusa', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+
+    // E a revogação continua registrada, com auditoria.
+    const estado = await withServiceRole(async (c) => {
+      const i = await c.query<{ revogado_em: string | null }>(
+        `select revogado_em from public.invitations where id = $1`,
+        [conviteId],
+      );
+      const a = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.audit_log where acao = 'convite_revogado'`,
+      );
+      return { revogadoEm: i.rows[0]!.revogado_em, auditorias: Number(a.rows[0]!.n) };
+    });
+
+    expect(estado.revogadoEm).not.toBeNull();
+    expect(estado.auditorias).toBe(1);
+  });
 });

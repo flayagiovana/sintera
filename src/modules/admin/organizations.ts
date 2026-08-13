@@ -28,6 +28,14 @@ export async function criarOrganizacao(
     .select('id')
     .single();
 
+  // O caso mais provável de todos — e o único destes alcançável pela tela
+  // normal — é repetir um slug. Sem esta tradução, a facilitadora lia
+  // `duplicate key value violates unique constraint "organizations_slug_key"`:
+  // em inglês, sobre uma constraint cujo nome ela não tem por que conhecer, e
+  // sem dizer o que fazer.
+  if (error?.code === '23505') {
+    throw new Error(`Já existe uma organização com o endereço "${dados.slug}".`);
+  }
   if (error) throw new Error(`Não foi possível criar a organização: ${error.message}`);
 
   const { error: erroAuditoria } = await db.from('audit_log').insert({

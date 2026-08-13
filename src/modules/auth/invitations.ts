@@ -11,8 +11,13 @@ const VALIDADE_DIAS = 7;
 const criarSchema = z
   .object({
     email: z.string().trim().toLowerCase().email('Informe um e-mail válido.'),
-    papelDestino: z.enum(['owner', 'advisor']),
-    orgId: z.string().uuid().optional(),
+    // Mensagens próprias, como no `aceitarSchema` abaixo: sem elas o Zod
+    // responde em inglês ("Invalid option: expected one of...", "Invalid UUID")
+    // e esse texto chega à tela, contra a regra de interface em pt-BR.
+    papelDestino: z.enum(['owner', 'advisor'], {
+      message: 'Escolha entre empresário e advisor.',
+    }),
+    orgId: z.string().uuid('Escolha uma organização válida.').optional(),
   })
   .refine((v) => (v.papelDestino === 'owner' ? Boolean(v.orgId) : !v.orgId), {
     message: 'Convite de empresário exige organização; convite de advisor não usa.',
@@ -68,6 +73,12 @@ export async function criarConvite(
     .select('id')
     .single();
 
+  // Mesma razão da tradução em `criarOrganizacao`: sem isto, uma organização
+  // inexistente devolvia `insert or update on table "invitations" violates
+  // foreign key constraint "invitations_org_id_fkey"` direto na tela.
+  if (error?.code === '23503') {
+    throw new Error('A organização escolhida não existe mais.');
+  }
   if (error) throw new Error(`Não foi possível criar o convite: ${error.message}`);
 
   const url = `${env.APP_URL}/convite/${token}`;
@@ -127,24 +138,27 @@ export async function aceitarConvite(input: {
 
   if (invalido) throw new Error('Convite inválido ou expirado.');
 
-  // REIVINDICAÇÃO ATÔMICA — emenda. A checagem acima é feita em memória, e duas
+  // REIVINDICAÇÃO ATÔMICA. A checagem acima é feita em memória, e duas
   // requisições simultâneas com o mesmo token passariam as duas por ela. Aqui o
-  // `is('aceito_em', null)` dentro do próprio UPDATE faz o Postgres decidir quem
-  // ganha: só uma das duas afeta uma linha, e a outra sai por esta porta com a
-  // mesma mensagem genérica de sempre.
+  // `.is(...)` dentro do próprio UPDATE faz o Postgres decidir quem ganha: só
+  // uma das duas afeta uma linha, e a outra sai por esta porta com a mesma
+  // mensagem genérica de sempre.
   //
   // Reivindicar ANTES de criar o acesso, e não depois, é o que impede o estado
   // pela metade: sem isso, uma falha entre criar o usuário e gravar o vínculo
   // deixaria a pessoa com conta, sem organização e com o convite ainda aberto —
   // e a nova tentativa esbarraria em "e-mail já cadastrado", sem saída.
-  // `revogado_em` entra na mesma reivindicação, pelo mesmo motivo: a checagem
-  // acima é em memória, e sem o `.is('revogado_em', null)` aqui dentro existe
-  // uma janela real entre ela e o UPDATE — a admin revoga exatamente nesse
-  // intervalo e o convite revogado ainda é aceito. Quem decide é o Postgres.
+  //
+  // A reivindicação marca `reivindicado_em`, NÃO `aceito_em`. Ver a migration
+  // 0006: usar `aceito_em` para as duas coisas fazia `revogarConvite` recusar
+  // revogar um convite meramente reivindicado, e a compensação seguinte apagava
+  // a revogação junto — a admin lia "já aceito", e o token concedia papel
+  // depois. `aceito_em` só é gravado no fim, quando o acesso existe de verdade.
   const { data: reivindicado } = await db
     .from('invitations')
-    .update({ aceito_em: new Date().toISOString() })
+    .update({ reivindicado_em: new Date().toISOString() })
     .eq('id', convite.id)
+    .is('reivindicado_em', null)
     .is('aceito_em', null)
     .is('revogado_em', null)
     .select('id')
@@ -192,6 +206,22 @@ export async function aceitarConvite(input: {
       if (e3) throw new Error(`Falha ao vincular à organização: ${e3.message}`);
     }
 
+    // FINALIZAÇÃO — só agora `aceito_em` é gravado, porque só agora o acesso
+    // existe de verdade. E é aqui que a corrida com a revogação se resolve: o
+    // `.is('revogado_em', null)` significa "se a admin revogou enquanto eu
+    // trabalhava, eu perdi". Nesse caso nenhuma linha é afetada, caímos na
+    // compensação, e a revogação dela permanece de pé — que é o desfecho certo,
+    // porque quem decidiu por último foi uma pessoa, não uma requisição.
+    const { data: finalizado } = await db
+      .from('invitations')
+      .update({ aceito_em: new Date().toISOString() })
+      .eq('id', convite.id)
+      .is('revogado_em', null)
+      .select('id')
+      .maybeSingle();
+
+    if (!finalizado) throw new Error('Convite inválido ou expirado.');
+
     // A auditoria fica DENTRO do try. `SECURITY_PRIVACY.md` lista mudança de
     // papel como a primeira ação que o audit_log registra — conceder papel de
     // plataforma sem deixar rastro não é sucesso, é falha silenciosa. Aqui
@@ -235,10 +265,18 @@ export async function aceitarConvite(input: {
       }
     }
 
+    // Solta APENAS a reivindicação, e nunca `revogado_em`. Se a admin revogou
+    // durante a janela, a revogação dela sobrevive a esta compensação — era
+    // exatamente isso que quebrava antes da migration 0006, quando as duas
+    // coisas moravam na mesma coluna. `aceito_em` também não é tocado: se
+    // chegamos aqui depois da finalização, quem falhou foi a auditoria, e
+    // desfazer o aceite é o comportamento correto — mas então ele é desfeito
+    // pela linha abaixo junto com a reivindicação.
     const { error: erroSoltar } = await db
       .from('invitations')
-      .update({ aceito_em: null })
-      .eq('id', convite.id);
+      .update({ reivindicado_em: null, aceito_em: null })
+      .eq('id', convite.id)
+      .is('revogado_em', null);
     if (erroSoltar) {
       console.error(
         `[convite] convite ${convite.id} não pôde ser devolvido ao estado não ` +
@@ -267,12 +305,21 @@ export async function revogarConvite(
   const dados = revogarSchema.parse(input);
   const db = createAdminClient();
 
-  // REIVINDICAÇÃO ATÔMICA, mesmo motivo do aceite: só revoga um convite que
-  // segue aberto — `.is('aceito_em', null).is('revogado_em', null)` dentro do
-  // próprio UPDATE, para que seja o Postgres a decidir, não uma checagem em
-  // memória. Quem chama aqui já é admin autenticado, então a mensagem de "não
-  // encontrado" pode ser específica, ao contrário da mensagem genérica do
-  // aceite.
+  // Condição no próprio UPDATE, para que seja o Postgres a decidir, não uma
+  // checagem em memória. Quem chama aqui já é admin autenticado, então a
+  // mensagem de "não encontrado" pode ser específica, ao contrário da mensagem
+  // genérica do aceite.
+  //
+  // REPARE NO QUE NÃO ESTÁ AQUI: não há `.is('reivindicado_em', null)`, e a
+  // ausência é deliberada. Um aceite em voo NÃO bloqueia a revogação — a admin
+  // vence. Antes da migration 0006 as duas coisas moravam em `aceito_em`, e o
+  // resultado era o pior desfecho possível: a revogação era recusada com "já
+  // aceito", o aceite falhava logo depois, a compensação reabria o convite, e o
+  // token seguia concedendo papel de plataforma. A admin tinha lido na tela que
+  // havia cancelado.
+  //
+  // Consequência boa de graça: convite preso porque o processo morreu no meio
+  // do aceite continua revogável. Antes, ficava travado para sempre.
   const { data: revogado, error: erroRevogar } = await db
     .from('invitations')
     .update({ revogado_em: new Date().toISOString(), revogado_por: ctx.userId })
