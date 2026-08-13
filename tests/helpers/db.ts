@@ -106,3 +106,32 @@ export async function createTestUser(
   if (error) throw error;
   return { id: data.user.id, email: data.user.email ?? email };
 }
+
+export const SENHA_TESTE = 'senha-de-teste-123';
+
+function anonKeys() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anon) throw new Error('Rode `npm run test:env` antes dos testes.');
+  return { url, anon };
+}
+
+/** Cliente sem sessão — o mesmo que o navegador de um visitante. */
+export function clienteAnonimo() {
+  const { url, anon } = anonKeys();
+  return createClient(url, anon, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+/**
+ * Cliente autenticado como o usuário, pela chave anônima.
+ * Passa por PostgREST com RLS ligada — o MESMO caminho da aplicação, e não o
+ * atalho de superusuário que `withServiceRole` usa.
+ */
+export async function clienteAutenticado(email: string, senha = SENHA_TESTE) {
+  const c = clienteAnonimo();
+  const { error } = await c.auth.signInWithPassword({ email, password: senha });
+  if (error) throw error;
+  return c;
+}
