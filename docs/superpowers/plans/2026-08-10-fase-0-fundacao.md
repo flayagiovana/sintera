@@ -2642,6 +2642,37 @@ git commit -m "feat(auth): login, logout, contexto de autorização e proteção
 - Create: `src/modules/auth/invitations.ts`
 - Create: `src/app/convite/[token]/page.tsx`
 - Test: `tests/db/invitations.test.ts`
+- **Modify (emenda): `tests/db/isolation.test.ts`** — classificar a tabela nova
+  e semear o cenário. Ver Step 1b; sem isso, três testes ficam vermelhos.
+- **Rename (emenda, decisão da fundadora): `src/middleware.ts` → `src/proxy.ts`.**
+  Ver Step 0.
+
+- [ ] **Step 0 (emenda): migrar `middleware.ts` para `proxy.ts`**
+
+O Next 16.3 marca a convenção `middleware` como obsoleta em favor de `proxy`, com
+aviso a cada build. A fundadora autorizou a migração nesta tarefa, que já mexe nas
+rotas públicas para acrescentar `/convite`.
+
+```bash
+npx @next/codemod@canary middleware-to-proxy .
+```
+
+Se o codemod não rodar de forma limpa, faça à mão: renomear o arquivo para
+`src/proxy.ts` e a função exportada de `middleware` para `proxy`. A `config` com o
+`matcher` não muda.
+
+Depois de migrar, **confirme que a proteção continua de pé** — não confie no build:
+
+```bash
+npm run dev
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://localhost:3000/inicio
+```
+Expected: `307 http://localhost:3000/login`. E `npm run build` sem o aviso de
+depreciação.
+
+Ajustar o docblock: ele explica que aquele arquivo NÃO é a fronteira de
+autorização. O argumento continua idêntico — e o nome novo passa a favorecê-lo,
+porque "proxy" não sugere porteiro. Mantenha o texto e troque só o nome.
 
 **Interfaces:**
 - Consumes: `createAdminClient()` de `src/db/admin.ts`; `AuthContext` de `src/auth/context.ts`; tabelas `organizations`, `users`, `org_members`, `audit_log`.
@@ -2700,6 +2731,79 @@ grant select, insert, update, delete on public.invitations to service_role;
 ```
 
 Aplicar: `npm run db:reset`
+
+**Emenda à política.** Escreva `(select public.is_admin())`, com o `select`, e não
+`public.is_admin()` cru — como já fazem todas as políticas da migration 0002. Ver a
+constraint global: envolver em `(select ...)` faz o planner elevar a chamada a
+InitPlan, avaliando uma vez por consulta em vez de uma vez por linha.
+
+- [ ] **Step 1b (emenda): classificar a tabela nova nos testes de isolamento**
+
+**Isto não é opcional e vai acontecer de qualquer jeito.** A Tarefa 5 deixou uma
+armadilha deliberada: nascer uma tabela em `public` sem classificação quebra os
+testes. Assim que a migration rodar, ficam vermelhos:
+
+1. `toda tabela de public está classificada por eixo de isolamento`
+2. `o cenário semeia linha de Org B em toda tabela com org_id`
+3. (se a classificação divergir do catálogo) `a classificação por eixo bate com as
+   colunas reais`
+
+**A resposta certa é classificar e semear — nunca afrouxar a guarda.** Em
+`tests/db/isolation.test.ts`:
+
+```ts
+  invitations: 'org_id',
+```
+
+E semear, no `beforeAll` do cenário, um convite pertencente à Org B — senão a
+varredura relata "sem vazamento" por falta de dado a vazar:
+
+```ts
+    // Convite da Org B: a linha que Ana não pode ver na varredura de org_id.
+    // `criado_por` exige um usuário existente; use o id de Bruno.
+    await c.query(
+      `insert into public.invitations
+         (org_id, email, papel_destino, token_hash, expira_em, criado_por)
+       values ($1, 'convidado-orgb@exemplo.com', 'owner', 'hash-cenario-orgb',
+               now() + interval '7 days', $2)`,
+      [orgBId, bruno.id],
+    );
+```
+
+**PONTO CEGO QUE A VARREDURA GENÉRICA NÃO COBRE, e que precisa de teste próprio.**
+Convite de advisor tem `org_id` **nulo** por constraint. Linha com `org_id` nulo é
+invisível para a varredura do eixo `org_id`: ela compara com o id da outra
+organização, e `null` não casa com nada. Ou seja, a varredura sozinha diria "sem
+vazamento" mesmo que a política estivesse escancarada para convites de advisor.
+Acrescente um teste dedicado:
+
+```ts
+  it('convite de advisor (org_id nulo) não aparece para cliente autenticado', async () => {
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.invitations
+           (org_id, email, papel_destino, token_hash, expira_em, criado_por)
+         values (null, 'advisor-convidado@exemplo.com', 'advisor', 'hash-advisor-nulo',
+                 now() + interval '7 days', $1)`,
+        [cenario.brunoId],
+      );
+    });
+
+    const visiveis = await asUser(cenario.anaId, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.invitations`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    // Ana é `owner`, não admin. A política é is_admin() — ela não vê NENHUM
+    // convite, nem os da própria organização, nem os de advisor sem org.
+    expect(visiveis).toBe(0);
+  });
+```
+
+Verifique que este teste não é vazio: troque a política para
+`using (true)`, confirme que ele acusa, e reverta.
 
 - [ ] **Step 2: Escrever o teste que falha**
 
@@ -2929,6 +3033,13 @@ export type EmailInput = {
 export async function enviarEmail(input: EmailInput): Promise<void> {
   if (env.EMAIL_DRIVER === 'console') {
     // Em desenvolvimento o e-mail vai para o terminal. Nunca em produção.
+    //
+    // ATENÇÃO (emenda): o corpo do convite contém o TOKEN, que é credencial —
+    // quem o tem cria o acesso. Este ramo despeja isso no log de propósito,
+    // porque em desenvolvimento é a única forma de abrir o link. É também a
+    // razão de `EMAIL_DRIVER=console` jamais poder existir em produção: a
+    // Tarefa 9 precisa garantir `EMAIL_DRIVER=resend` no ambiente publicado.
+    // O token nunca vai para `audit_log` — lá gravamos só o id do convite.
     console.info(`[email] para=${input.para} assunto=${input.assunto}\n${input.html}`);
     return;
   }
@@ -3107,38 +3218,77 @@ export async function aceitarConvite(input: {
 
   if (invalido) throw new Error('Convite inválido ou expirado.');
 
-  const { data: criado, error: erroAuth } = await db.auth.admin.createUser({
-    email: convite.email,
-    password: dados.senha,
-    email_confirm: true,
-    user_metadata: { nome: dados.nome },
-  });
-
-  if (erroAuth || !criado.user) {
-    throw new Error(`Não foi possível criar o acesso: ${erroAuth?.message ?? 'erro desconhecido'}`);
-  }
-
-  const userId = criado.user.id;
-
-  // O papel vem do convite — nunca do formulário de cadastro.
-  if (convite.papel_destino === 'advisor') {
-    await db.from('users').update({ papel_plataforma: 'advisor' }).eq('id', userId);
-    await db.from('advisor_profiles').insert({
-      user_id: userId,
-      nome_publico: dados.nome,
-    });
-  }
-
-  if (convite.org_id) {
-    await db
-      .from('org_members')
-      .insert({ org_id: convite.org_id, user_id: userId, papel: 'owner' });
-  }
-
-  await db
+  // REIVINDICAÇÃO ATÔMICA — emenda. A checagem acima é feita em memória, e duas
+  // requisições simultâneas com o mesmo token passariam as duas por ela. Aqui o
+  // `is('aceito_em', null)` dentro do próprio UPDATE faz o Postgres decidir quem
+  // ganha: só uma das duas afeta uma linha, e a outra sai por esta porta com a
+  // mesma mensagem genérica de sempre.
+  //
+  // Reivindicar ANTES de criar o acesso, e não depois, é o que impede o estado
+  // pela metade: sem isso, uma falha entre criar o usuário e gravar o vínculo
+  // deixaria a pessoa com conta, sem organização e com o convite ainda aberto —
+  // e a nova tentativa esbarraria em "e-mail já cadastrado", sem saída.
+  const { data: reivindicado } = await db
     .from('invitations')
     .update({ aceito_em: new Date().toISOString() })
-    .eq('id', convite.id);
+    .eq('id', convite.id)
+    .is('aceito_em', null)
+    .select('id')
+    .maybeSingle();
+
+  if (!reivindicado) throw new Error('Convite inválido ou expirado.');
+
+  let userIdCriado: string | null = null;
+
+  try {
+    const { data: criado, error: erroAuth } = await db.auth.admin.createUser({
+      // O token no link prova controle do e-mail; não há segunda confirmação.
+      email: convite.email,
+      password: dados.senha,
+      email_confirm: true,
+      user_metadata: { nome: dados.nome },
+    });
+
+    if (erroAuth || !criado.user) {
+      throw new Error(
+        `Não foi possível criar o acesso: ${erroAuth?.message ?? 'erro desconhecido'}`,
+      );
+    }
+
+    userIdCriado = criado.user.id;
+
+    // O papel vem do convite — nunca do formulário de cadastro.
+    if (convite.papel_destino === 'advisor') {
+      const { error: e1 } = await db
+        .from('users')
+        .update({ papel_plataforma: 'advisor' })
+        .eq('id', userIdCriado);
+      if (e1) throw new Error(`Falha ao atribuir o papel: ${e1.message}`);
+
+      const { error: e2 } = await db
+        .from('advisor_profiles')
+        .insert({ user_id: userIdCriado, nome_publico: dados.nome });
+      if (e2) throw new Error(`Falha ao criar o perfil de advisor: ${e2.message}`);
+    }
+
+    if (convite.org_id) {
+      const { error: e3 } = await db
+        .from('org_members')
+        .insert({ org_id: convite.org_id, user_id: userIdCriado, papel: 'owner' });
+      if (e3) throw new Error(`Falha ao vincular à organização: ${e3.message}`);
+    }
+  } catch (erro) {
+    // COMPENSAÇÃO. Uma falha transitória não pode queimar o único link que a
+    // pessoa tem. Apagar o usuário de auth cascateia para public.users (o FK é
+    // `on delete cascade`), e devolver o convite ao estado não usado permite
+    // tentar de novo. A ordem importa: solta o convite por último, para que ele
+    // nunca fique reutilizável com um usuário órfão ainda de pé.
+    if (userIdCriado) await db.auth.admin.deleteUser(userIdCriado);
+    await db.from('invitations').update({ aceito_em: null }).eq('id', convite.id);
+    throw erro;
+  }
+
+  const userId = userIdCriado;
 
   await db.from('audit_log').insert({
     actor_user_id: userId,
@@ -3153,6 +3303,68 @@ export async function aceitarConvite(input: {
 }
 ```
 
+**Emenda — dois testes a mais em `tests/db/invitations.test.ts`:**
+
+```ts
+  it('convite para e-mail que já tem conta falha e NÃO queima o convite', async () => {
+    const admin = await createTestUser('admin-inv6@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    await createTestUser('jaexiste@exemplo.com', { nome: 'Já Existe' });
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'jaexiste@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await expect(
+      aceitarConvite({ token, nome: 'Tentativa', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/não foi possível criar o acesso/i);
+
+    // A compensação precisa ter devolvido o convite: uma falha aqui não pode
+    // deixar a pessoa sem link e sem recurso.
+    const aceitoEm = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ aceito_em: string | null }>(
+        `select aceito_em from public.invitations where email = 'jaexiste@exemplo.com'`,
+      );
+      return rows[0]!.aceito_em;
+    });
+    expect(aceitoEm).toBeNull();
+  });
+
+  it('duas aceitações simultâneas do mesmo token criam UM acesso só', async () => {
+    const admin = await createTestUser('admin-inv7@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'corrida@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    const resultados = await Promise.allSettled([
+      aceitarConvite({ token, nome: 'A', senha: 'senha-de-teste-123' }),
+      aceitarConvite({ token, nome: 'B', senha: 'senha-de-teste-123' }),
+    ]);
+
+    expect(resultados.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+
+    const contas = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.users where email = 'corrida@exemplo.com'`,
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(contas).toBe(1);
+  });
+```
+
+**Verifique que o teste de corrida não é vazio:** remova o `.is('aceito_em', null)`
+da reivindicação e confirme que ele acusa. Reverta em seguida. Se por acaso ele
+continuar verde sem a cláusula — porque a unicidade de e-mail do Auth já contém a
+corrida — **diga isso no relatório em vez de fingir que o teste prova a
+reivindicação atômica.** O valor dele passa a ser garantir que a contenção
+existe em alguma camada, e isso precisa estar escrito.
+
 - [ ] **Step 7: Rodar o teste e confirmar que passa**
 
 Run: `npm run test -- tests/db/invitations.test.ts`
@@ -3160,11 +3372,53 @@ Expected: PASS — 8 testes
 
 - [ ] **Step 8: Criar a página de aceite do convite**
 
+**Emenda — a versão original engolia o erro.** A action inline não tratava
+exceção: token expirado, já usado ou inválido derrubava a página num erro não
+tratado, DEPOIS de a pessoa ter preenchido o formulário. Quem recebe um convite
+vencido é justamente quem mais precisa de uma frase clara. Siga o mesmo padrão da
+tela de login: `useActionState` com a mensagem na tela.
+
+Criar `src/auth/convite-actions.ts`:
+
+```ts
+'use server';
+
+import { redirect } from 'next/navigation';
+import { aceitarConvite } from '@/modules/auth/invitations';
+
+export async function aceitarConviteAction(
+  _anterior: { erro: string } | null,
+  formData: FormData,
+): Promise<{ erro: string }> {
+  try {
+    await aceitarConvite({
+      token: String(formData.get('token') ?? ''),
+      nome: String(formData.get('nome') ?? ''),
+      senha: String(formData.get('senha') ?? ''),
+    });
+  } catch (erro) {
+    // `redirect()` sinaliza por exceção; deixe-a passar.
+    if (erro instanceof Error && erro.message === 'NEXT_REDIRECT') throw erro;
+    return {
+      erro:
+        erro instanceof Error
+          ? erro.message
+          : 'Não foi possível criar seu acesso.',
+    };
+  }
+
+  redirect('/login');
+}
+```
+
+Criar `src/app/convite/[token]/formulario.tsx` (`'use client'`, com
+`useActionState`, um `<input type="hidden" name="token" value={token} />`, e o
+mesmo bloco `role="alert"` da tela de login).
+
 Criar `src/app/convite/[token]/page.tsx`:
 
 ```tsx
-import { redirect } from 'next/navigation';
-import { aceitarConvite } from '@/modules/auth/invitations';
+import { Formulario } from './formulario';
 
 export default async function ConvitePage({
   params,
@@ -3172,16 +3426,6 @@ export default async function ConvitePage({
   params: Promise<{ token: string }>;
 }) {
   const { token } = await params;
-
-  async function aceitar(formData: FormData) {
-    'use server';
-    await aceitarConvite({
-      token,
-      nome: String(formData.get('nome') ?? ''),
-      senha: String(formData.get('senha') ?? ''),
-    });
-    redirect('/login');
-  }
 
   return (
     <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-8 px-6">
@@ -3192,40 +3436,20 @@ export default async function ConvitePage({
         </p>
       </div>
 
-      <form action={aceitar} className="flex flex-col gap-4">
-        <label className="flex flex-col gap-1.5 text-sm">
-          Seu nome
-          <input
-            name="nome"
-            required
-            minLength={2}
-            className="rounded-md border border-neutral-300 px-3 py-2"
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5 text-sm">
-          Senha
-          <input
-            name="senha"
-            type="password"
-            required
-            minLength={8}
-            autoComplete="new-password"
-            className="rounded-md border border-neutral-300 px-3 py-2"
-          />
-        </label>
-
-        <button
-          type="submit"
-          className="rounded-md bg-neutral-900 px-4 py-2 text-white"
-        >
-          Criar acesso
-        </button>
-      </form>
+      <Formulario token={token} />
     </main>
   );
 }
 ```
+
+O `<Formulario>` traz os campos nome e senha (`minLength={2}` e `minLength={8}`,
+`autoComplete="new-password"`), o token em campo oculto, o botão com estado
+`pendente`, e a mensagem de erro em `role="alert"` — tudo espelhando
+`src/app/login/page.tsx`.
+
+**Verificação obrigatória deste passo:** abrir `/convite/token-que-nao-existe`,
+preencher e enviar. Expected: a página continua de pé e mostra "Convite inválido
+ou expirado." Sem tela de erro do Next, sem 500.
 
 - [ ] **Step 9: Verificar o fluxo completo manualmente**
 
