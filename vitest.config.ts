@@ -8,6 +8,14 @@ export default defineConfig({
     setupFiles: ['tests/setup.ts'],
     hookTimeout: 30_000,
     testTimeout: 30_000,
+    // NÃO REMOVA. Três arquivos de teste chamam `resetDb()`, que roda
+    // `truncate` em todas as tabelas e `delete from auth.users` (ver
+    // tests/helpers/db.ts). Em paralelo, o reset de um arquivo apagaria os
+    // dados que outro acabou de semear, no meio do teste dele. O sintoma não
+    // seria uma falha limpa: seria intermitência, em testes de isolamento
+    // cuja razão de existir é justamente ser confiável. Se um dia a suíte
+    // ficar lenta demais, a saída é dar a cada arquivo o seu próprio schema
+    // ou banco — não ligar o paralelismo.
     fileParallelism: false,
   },
   resolve: {
