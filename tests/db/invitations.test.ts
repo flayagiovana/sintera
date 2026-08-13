@@ -7,7 +7,9 @@ vi.mock('@/lib/mailer', () => ({
 }));
 
 const { criarOrganizacao } = await import('@/modules/admin/organizations');
-const { criarConvite, aceitarConvite } = await import('@/modules/auth/invitations');
+const { criarConvite, aceitarConvite, revogarConvite } = await import(
+  '@/modules/auth/invitations'
+);
 
 function ctxAdmin(userId: string): AuthContext {
   return {
@@ -328,5 +330,116 @@ describe('convites', () => {
     //
     // Com a cláusula, a perdedora sai antes de criar ou compensar coisa alguma.
     expect(aceitoEm).not.toBeNull();
+  });
+
+  it('revogar impede o aceite, com a mesma mensagem genérica de sempre', async () => {
+    const admin = await createTestUser('admin-inv9@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'revogado@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    const conviteId = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ id: string }>(
+        `select id from public.invitations where email = 'revogado@exemplo.com'`,
+      );
+      return rows[0]!.id;
+    });
+
+    await revogarConvite(ctxAdmin(admin.id), { conviteId });
+
+    // Mesma mensagem de token inexistente/expirado/já aceito — quem chega
+    // pela URL do convite não tem como distinguir revogado de qualquer outro
+    // motivo de invalidez.
+    await expect(
+      aceitarConvite({ token, nome: 'Tentativa', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('revogar convite já aceito falha e NÃO desfaz o aceite', async () => {
+    const admin = await createTestUser('admin-inv10@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'ja-aceito@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await aceitarConvite({ token, nome: 'Aceitou', senha: 'senha-de-teste-123' });
+
+    const conviteId = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ id: string }>(
+        `select id from public.invitations where email = 'ja-aceito@exemplo.com'`,
+      );
+      return rows[0]!.id;
+    });
+
+    await expect(revogarConvite(ctxAdmin(admin.id), { conviteId })).rejects.toThrow(
+      /não encontrado|já aceito|já revogado/i,
+    );
+
+    const estado = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{
+        aceito_em: string | null;
+        revogado_em: string | null;
+      }>(
+        `select aceito_em, revogado_em from public.invitations where id = $1`,
+        [conviteId],
+      );
+      return rows[0]!;
+    });
+    expect(estado.aceito_em).not.toBeNull();
+    expect(estado.revogado_em).toBeNull();
+  });
+
+  it('não-admin não revoga convite', async () => {
+    const admin = await createTestUser('admin-inv11@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const ana = await createTestUser('ana-inv3@exemplo.com', { nome: 'Ana' });
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'para-nao-admin@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const conviteId = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ id: string }>(
+        `select id from public.invitations where email = 'para-nao-admin@exemplo.com'`,
+      );
+      return rows[0]!.id;
+    });
+    void url;
+
+    await expect(
+      revogarConvite(ctxCliente(ana.id), { conviteId }),
+    ).rejects.toThrow(/permissão/i);
+  });
+
+  it('a revogação é auditada como convite_revogado', async () => {
+    const admin = await createTestUser('admin-inv12@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'auditar-revogacao@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    void url;
+    const conviteId = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ id: string }>(
+        `select id from public.invitations where email = 'auditar-revogacao@exemplo.com'`,
+      );
+      return rows[0]!.id;
+    });
+
+    await revogarConvite(ctxAdmin(admin.id), { conviteId });
+
+    const acoes = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ acao: string }>(
+        `select acao from public.audit_log order by id`,
+      );
+      return rows.map((r) => r.acao);
+    });
+
+    expect(acoes).toEqual(['convite_criado', 'convite_revogado']);
   });
 });

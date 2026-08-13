@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { createAdminClient } from '@/db/admin';
+import { createServerClient } from '@/db/client';
 import { enviarEmail } from '@/lib/mailer';
 import { env } from '@/lib/env.server';
 import type { AuthContext } from '@/auth/context';
@@ -112,15 +113,16 @@ export async function aceitarConvite(input: {
 
   const { data: convite } = await db
     .from('invitations')
-    .select('id, org_id, email, papel_destino, expira_em, aceito_em')
+    .select('id, org_id, email, papel_destino, expira_em, aceito_em, revogado_em')
     .eq('token_hash', hashToken(dados.token))
     .maybeSingle();
 
-  // Mensagem única para token inexistente, expirado ou já usado:
+  // Mensagem única para token inexistente, expirado, revogado ou já usado:
   // não damos pistas sobre convites de terceiros.
   const invalido =
     !convite ||
     convite.aceito_em !== null ||
+    convite.revogado_em !== null ||
     new Date(convite.expira_em).getTime() < Date.now();
 
   if (invalido) throw new Error('Convite inválido ou expirado.');
@@ -135,11 +137,16 @@ export async function aceitarConvite(input: {
   // pela metade: sem isso, uma falha entre criar o usuário e gravar o vínculo
   // deixaria a pessoa com conta, sem organização e com o convite ainda aberto —
   // e a nova tentativa esbarraria em "e-mail já cadastrado", sem saída.
+  // `revogado_em` entra na mesma reivindicação, pelo mesmo motivo: a checagem
+  // acima é em memória, e sem o `.is('revogado_em', null)` aqui dentro existe
+  // uma janela real entre ela e o UPDATE — a admin revoga exatamente nesse
+  // intervalo e o convite revogado ainda é aceito. Quem decide é o Postgres.
   const { data: reivindicado } = await db
     .from('invitations')
     .update({ aceito_em: new Date().toISOString() })
     .eq('id', convite.id)
     .is('aceito_em', null)
+    .is('revogado_em', null)
     .select('id')
     .maybeSingle();
 
@@ -243,4 +250,115 @@ export async function aceitarConvite(input: {
   }
 
   return { userId: userIdCriado };
+}
+
+const revogarSchema = z.object({
+  conviteId: z.string().uuid('Identificador de convite inválido.'),
+});
+
+export async function revogarConvite(
+  ctx: AuthContext,
+  input: { conviteId: string },
+): Promise<void> {
+  if (ctx.role !== 'admin') {
+    throw new Error('Sem permissão para revogar convites.');
+  }
+
+  const dados = revogarSchema.parse(input);
+  const db = createAdminClient();
+
+  // REIVINDICAÇÃO ATÔMICA, mesmo motivo do aceite: só revoga um convite que
+  // segue aberto — `.is('aceito_em', null).is('revogado_em', null)` dentro do
+  // próprio UPDATE, para que seja o Postgres a decidir, não uma checagem em
+  // memória. Quem chama aqui já é admin autenticado, então a mensagem de "não
+  // encontrado" pode ser específica, ao contrário da mensagem genérica do
+  // aceite.
+  const { data: revogado, error: erroRevogar } = await db
+    .from('invitations')
+    .update({ revogado_em: new Date().toISOString(), revogado_por: ctx.userId })
+    .eq('id', dados.conviteId)
+    .is('aceito_em', null)
+    .is('revogado_em', null)
+    .select('id, org_id')
+    .maybeSingle();
+
+  if (erroRevogar) {
+    throw new Error(`Não foi possível revogar o convite: ${erroRevogar.message}`);
+  }
+  if (!revogado) {
+    throw new Error('Convite não encontrado, já aceito ou já revogado.');
+  }
+
+  // Auditoria VERIFICADA — mesma regra da Tarefa 7: revogar um convite (que
+  // concederia papel de plataforma) sem deixar rastro é falha, não sucesso.
+  // Se a auditoria falhar, desfaz a revogação em vez de devolver sucesso.
+  const { error: erroAuditoria } = await db.from('audit_log').insert({
+    actor_user_id: ctx.userId,
+    acao: 'convite_revogado',
+    recurso_tipo: 'invitation',
+    recurso_id: revogado.id,
+    org_id: revogado.org_id,
+    metadata: {},
+  });
+
+  if (erroAuditoria) {
+    await db
+      .from('invitations')
+      .update({ revogado_em: null, revogado_por: null })
+      .eq('id', revogado.id);
+    throw new Error(
+      `Falha ao registrar a auditoria da revogação: ${erroAuditoria.message}`,
+    );
+  }
+}
+
+export type Convite = {
+  id: string;
+  email: string;
+  papelDestino: 'owner' | 'advisor';
+  orgId: string | null;
+  orgNome: string | null;
+  expiraEm: string;
+  aceitoEm: string | null;
+  revogadoEm: string | null;
+  criadoEm: string;
+};
+
+export async function listarConvites(ctx: AuthContext): Promise<Convite[]> {
+  if (ctx.role !== 'admin') {
+    throw new Error('Sem permissão para listar convites.');
+  }
+
+  // Leitura pela RLS, e não por service_role: a política `invitations_le_admin`
+  // já restringe a admin. Ler por aqui faz a política ser exercitada de
+  // verdade em produção — se um dia ela quebrar, a tela some em vez de vazar.
+  const supabase = await createServerClient();
+  const { data, error } = await supabase
+    .from('invitations')
+    .select(
+      'id, email, papel_destino, org_id, expira_em, aceito_em, revogado_em, created_at, organizations(nome)',
+    )
+    .order('created_at', { ascending: false });
+
+  if (error) throw new Error(`Não foi possível listar os convites: ${error.message}`);
+
+  return (data ?? []).map((c) => {
+    // O embed do PostgREST para uma FK many-to-one costuma vir como objeto,
+    // mas tratamos os dois formatos por segurança — sem tipos gerados do
+    // banco, o cliente não garante a forma exata em tempo de compilação.
+    const org = c.organizations as { nome: string } | { nome: string }[] | null;
+    const orgNome = Array.isArray(org) ? (org[0]?.nome ?? null) : (org?.nome ?? null);
+
+    return {
+      id: c.id as string,
+      email: c.email as string,
+      papelDestino: c.papel_destino as 'owner' | 'advisor',
+      orgId: c.org_id as string | null,
+      orgNome,
+      expiraEm: c.expira_em as string,
+      aceitoEm: c.aceito_em as string | null,
+      revogadoEm: c.revogado_em as string | null,
+      criadoEm: c.created_at as string,
+    };
+  });
 }

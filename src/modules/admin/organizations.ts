@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { createAdminClient } from '@/db/admin';
+import { createServerClient } from '@/db/client';
 import type { AuthContext } from '@/auth/context';
 
 const schema = z.object({
@@ -50,4 +51,25 @@ export async function criarOrganizacao(
   }
 
   return { id: data.id };
+}
+
+export type Org = { id: string; nome: string; slug: string };
+
+export async function listarOrganizacoes(ctx: AuthContext): Promise<Org[]> {
+  if (ctx.role !== 'admin') {
+    throw new Error('Sem permissão para listar organizações.');
+  }
+
+  // Leitura pela RLS, não por service_role: a política `organizations_le_das_
+  // proprias` já libera admin (via is_admin()). Ler por aqui exercita a
+  // política de verdade em produção — se ela quebrar, a lista some, não vaza.
+  const supabase = await createServerClient();
+  const { data, error } = await supabase
+    .from('organizations')
+    .select('id, nome, slug')
+    .order('nome');
+
+  if (error) throw new Error(`Não foi possível listar as organizações: ${error.message}`);
+
+  return data ?? [];
 }
