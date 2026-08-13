@@ -106,3 +106,55 @@ sem revisão de terceiros.
 **Condição de pagamento.** Antes do piloto com empresários reais, ou no primeiro
 momento em que um consentimento precisar ser oposto a alguém. O que falta: tabela
 `consent_texts` versionada e verificação do hash no servidor.
+
+### 2026-08-13 — o login diz pelo tempo o que a mensagem esconde
+
+**O que é.** A mensagem de erro do login é genérica de propósito — "E-mail ou
+senha incorretos" — mas a **duração** da resposta não é. Medido nesta base, com
+dez amostras de cada: e-mail existente responde em ~245ms, e-mail inexistente
+em ~84ms, **sem sobreposição** entre os dois conjuntos. Uma única requisição
+classifica um endereço com certeza. A causa é do servidor de auth, não nossa:
+ele não gasta tempo verificando senha de usuário que não existe.
+
+Junto disso: não há limite de tentativas. Setenta tentativas seguidas de senha
+foram aceitas sem nenhuma recusa por excesso.
+
+**Por que aceitamos, e por que NÃO pusemos um piso de tempo.** Um atraso
+constante em `entrar` fecharia a porta da aplicação e deixaria escancarada a do
+Supabase: a chave anônima é pública por desenho, e o mesmo oráculo responde
+direto em `/auth/v1/token`. Seria uma correção que parece segurança sem ser —
+custaria latência em todo login legítimo e não fecharia o buraco. Fechar de
+verdade é ativar CAPTCHA no projeto Supabase, que é configuração de nuvem e não
+existe no ambiente local.
+
+**O que isso significa hoje.** O risco é de **privacidade, não de acesso**:
+revela *quem* é cliente da Sintera, e não dá acesso a linha alguma de dado. Para
+uma consultoria pequena e por convite, "fulano é cliente" é informação
+confidencial — por isso está registrado, e não ignorado.
+
+**Condição de pagamento.** Antes do piloto com empresários reais. O que falta:
+`[auth.captcha]` habilitado no projeto Supabase de produção, e uma decisão sobre
+limite de tentativas por conta (o limite por IP do Supabase em nuvem é 30 a cada
+5 minutos, e não protege contra varredura distribuída de e-mails).
+
+### 2026-08-13 — as server actions de login não têm teste automatizado
+
+**O que é.** `src/auth/actions.ts` (`entrar` e `sair`) é o único endpoint POST
+exposto do produto e não tem teste. O contexto de autorização que ele produz
+tem — seis testes, incluindo papel forjado por dois vetores diferentes — mas o
+caminho do formulário em si foi verificado só por clique manual.
+
+**Por que aceitamos.** Testar as actions exige o runtime de requisição do Next
+(`cookies()`), o que empurra para teste de ponta a ponta com servidor no ar.
+`ACCEPTANCE_CRITERIA.md` já prevê exatamente isso na **Camada 4 — Fumaça de
+ponta a ponta (2 testes)**, e o login é parte do percurso do ciclo digital. Criar
+agora uma terceira forma de teste, só para este arquivo, custaria mais do que
+esperar o lugar certo.
+
+**O que isso significa hoje.** As duas coisas que mais importam já estão
+cobertas por outro caminho: que o papel vem do servidor (`tests/auth/`) e que a
+RLS contém tudo (53 testes de isolamento). O que falta é a mecânica do
+formulário: senha errada não cria sessão, `sair()` limpa o cookie.
+
+**Condição de pagamento.** Junto com os testes de fumaça da Camada 4, antes do
+piloto.

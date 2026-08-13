@@ -76,6 +76,17 @@ export async function middleware(request: NextRequest) {
   return response;
 }
 
+/**
+ * O que NÃO passa por aqui. A lista original devolvia `307 → /login` para
+ * `/robots.txt`, `/manifest.json`, `/foo.woff2`, `/foo.css` e até `/foo.jpeg`
+ * (a exclusão tinha `jpg`, não `jpeg`) — ou seja, uma fonte self-hosted faria
+ * a PRÓPRIA tela de login deixar de carregá-la para quem ainda não entrou.
+ * Inofensivo enquanto `public/` só tem o favicon; some no dia em que não tiver.
+ */
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|webp)$).*)'],
+  // Precisa ser UMA string literal. Concatenar com `+` quebra o build: o Next
+  // lê este objeto estaticamente, sem executar o arquivo.
+  matcher: [
+    '/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|manifest.json|site.webmanifest|.*\\.(?:svg|png|jpg|jpeg|gif|webp|avif|ico|css|js|woff|woff2|ttf)$).*)',
+  ],
 };

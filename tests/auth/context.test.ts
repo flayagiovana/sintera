@@ -40,6 +40,42 @@ describe('contexto de autorização', () => {
     expect(depois?.role).toBe('admin');
   });
 
+  it('ignora papel forjado escrito DEPOIS do cadastro, com a própria sessão', async () => {
+    // Vetor diferente do teste acima, e mais realista: o cadastro é feito pela
+    // facilitadora, mas `updateUser` é chamável a qualquer momento pela pessoa
+    // logada, com a chave anônima. Se `resolverContexto` lesse `user_metadata`,
+    // qualquer cliente viraria admin por conta própria, sem tocar no banco.
+    const vitima = await createTestUser('vitima-update@exemplo.com', { nome: 'Vítima' });
+    const supabase = await clienteAutenticado('vitima-update@exemplo.com');
+
+    const { error } = await supabase.auth.updateUser({
+      data: { papel_plataforma: 'admin', role: 'admin', papel: 'admin' },
+    });
+    expect(error).toBeNull(); // o update passa — é campo do usuário mesmo
+
+    const { data: sessao } = await supabase.auth.getUser();
+    expect(sessao.user?.user_metadata?.papel_plataforma).toBe('admin'); // gravou
+
+    const ctx = await resolverContexto(supabase);
+    expect(ctx?.userId).toBe(vitima.id);
+    expect(ctx?.role).toBe('owner'); // e não vale de nada
+  });
+
+  it('recusa autocadastro pela chave anônima', async () => {
+    // MVP_SCOPE.md: "Cadastro por convite da facilitadora (sem signup aberto)."
+    // Sem esta guarda, qualquer pessoa com a chave anônima — que é pública por
+    // desenho — cria conta, recebe sessão na hora e nasce em public.users como
+    // `owner`. A RLS contém (orgIds vazio, nenhuma linha alheia), mas contas
+    // ilimitadas atravessam o casamento convite×e-mail da Tarefa 7.
+    const { data, error } = await clienteAnonimo().auth.signUp({
+      email: `intruso-${Date.now()}@exemplo.com`,
+      password: 'senha-de-teste-123',
+    });
+
+    expect(error).not.toBeNull();
+    expect(data.session).toBeNull();
+  });
+
   it('orgIds traz só as organizações do próprio usuário', async () => {
     const ana = await createTestUser('ana-ctx@exemplo.com', { nome: 'Ana' });
     await createTestUser('bruno-ctx@exemplo.com', { nome: 'Bruno' });
