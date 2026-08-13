@@ -2,7 +2,7 @@ import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 
 /**
- * ⚠️ ESTE MIDDLEWARE NÃO É A FRONTEIRA DE AUTORIZAÇÃO.
+ * ⚠️ ESTE PROXY NÃO É A FRONTEIRA DE AUTORIZAÇÃO.
  *
  * Ele existe para duas coisas: renovar o cookie de sessão e evitar que quem não
  * está autenticado veja uma tela piscar antes do redirecionamento. É conforto,
@@ -24,7 +24,7 @@ function ehPublica(caminho: string): boolean {
   return ROTAS_PUBLICAS.some((p) => caminho === p || caminho.startsWith(`${p}/`));
 }
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });
 
   // Sem `!`. Variável ausente aqui deixaria o cliente indefinido e todo mundo
@@ -33,7 +33,7 @@ export async function middleware(request: NextRequest) {
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !anonKey) {
     throw new Error(
-      'NEXT_PUBLIC_SUPABASE_URL e NEXT_PUBLIC_SUPABASE_ANON_KEY são obrigatórias no middleware.',
+      'NEXT_PUBLIC_SUPABASE_URL e NEXT_PUBLIC_SUPABASE_ANON_KEY são obrigatórias no proxy.',
     );
   }
 

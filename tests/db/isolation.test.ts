@@ -34,6 +34,7 @@ const EIXO_DE_ISOLAMENTO: Record<string, string> = {
   advisor_profiles: 'user_id',
   consents: 'user_id',
   audit_log: 'org_id',
+  invitations: 'org_id',
 };
 
 /** Tabelas do schema public que carregam org_id. */
@@ -124,6 +125,16 @@ beforeAll(async () => {
        values ($1, 'termos_de_uso', 'v1', 'hash-ana'),
               ($2, 'termos_de_uso', 'v1', 'hash-bruno')`,
       [ana.id, bruno.id],
+    );
+
+    // Convite da Org B: a linha que Ana não pode ver na varredura de org_id.
+    // `criado_por` exige um usuário existente; use o id de Bruno.
+    await c.query(
+      `insert into public.invitations
+         (org_id, email, papel_destino, token_hash, expira_em, criado_por)
+       values ($1, 'convidado-orgb@exemplo.com', 'owner', 'hash-cenario-orgb',
+               now() + interval '7 days', $2)`,
+      [orgB, bruno.id],
     );
 
     return { orgAId: orgA, orgBId: orgB };
@@ -358,6 +369,35 @@ describe('isolamento entre organizações', () => {
       if (eixo === 'org_id') expect(comOrgId).toContain(tabela);
       if (eixo === 'user_id') expect(comUserId).toContain(tabela);
     }
+  });
+
+  // Ponto cego que a varredura genérica de org_id NÃO cobre. Convite de
+  // advisor tem org_id NULO por constraint (invitations_org_coerente). Uma
+  // linha com org_id nulo é invisível para a varredura do eixo org_id: ela
+  // compara com o id da outra organização, e `null` não casa com nada. Ou
+  // seja, a varredura sozinha diria "sem vazamento" mesmo que a política
+  // estivesse escancarada para convites de advisor. Teste dedicado.
+  it('convite de advisor (org_id nulo) não aparece para cliente autenticado', async () => {
+    await withServiceRole(async (c) => {
+      await c.query(
+        `insert into public.invitations
+           (org_id, email, papel_destino, token_hash, expira_em, criado_por)
+         values (null, 'advisor-convidado@exemplo.com', 'advisor', 'hash-advisor-nulo',
+                 now() + interval '7 days', $1)`,
+        [cenario.brunoId],
+      );
+    });
+
+    const visiveis = await asUser(cenario.anaId, async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.invitations`,
+      );
+      return Number(rows[0]!.n);
+    });
+
+    // Ana é `owner`, não admin. A política é is_admin() — ela não vê NENHUM
+    // convite, nem os da própria organização, nem os de advisor sem org.
+    expect(visiveis).toBe(0);
   });
 
   // --------------------------------------------------------------------

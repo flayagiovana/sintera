@@ -1,0 +1,264 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestUser, resetDb, withServiceRole } from '../helpers/db';
+import type { AuthContext } from '@/auth/context';
+
+vi.mock('@/lib/mailer', () => ({
+  enviarEmail: vi.fn(async () => undefined),
+}));
+
+const { criarOrganizacao } = await import('@/modules/admin/organizations');
+const { criarConvite, aceitarConvite } = await import('@/modules/auth/invitations');
+
+function ctxAdmin(userId: string): AuthContext {
+  return {
+    userId,
+    email: 'admin@exemplo.com',
+    nome: 'Admin',
+    role: 'admin',
+    orgIds: [],
+  };
+}
+
+function ctxCliente(userId: string): AuthContext {
+  return { userId, email: 'ana@exemplo.com', nome: 'Ana', role: 'owner', orgIds: [] };
+}
+
+async function promoverAdmin(userId: string) {
+  await withServiceRole(async (c) => {
+    await c.query(`update public.users set papel_plataforma = 'admin' where id = $1`, [
+      userId,
+    ]);
+  });
+}
+
+describe('convites', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('admin cria organização e convida o empresário; o aceite cria o vínculo', async () => {
+    const admin = await createTestUser('admin-inv@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+
+    const org = await criarOrganizacao(ctxAdmin(admin.id), {
+      nome: 'Padaria do Bairro',
+      slug: 'padaria-do-bairro',
+    });
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'dona@padaria.com',
+      papelDestino: 'owner',
+      orgId: org.id,
+    });
+
+    const token = url.split('/').pop()!;
+    expect(token.length).toBeGreaterThan(20);
+
+    const { userId } = await aceitarConvite({
+      token,
+      nome: 'Dona Maria',
+      senha: 'senha-de-teste-123',
+    });
+
+    const estado = await withServiceRole(async (c) => {
+      const u = await c.query<{ nome: string; papel_plataforma: string }>(
+        `select nome, papel_plataforma from public.users where id = $1`,
+        [userId],
+      );
+      const m = await c.query<{ org_id: string; papel: string }>(
+        `select org_id, papel from public.org_members where user_id = $1`,
+        [userId],
+      );
+      const i = await c.query<{ aceito_em: string | null }>(
+        `select aceito_em from public.invitations where email = 'dona@padaria.com'`,
+      );
+      return { user: u.rows[0], membro: m.rows[0], convite: i.rows[0] };
+    });
+
+    expect(estado.user).toMatchObject({ nome: 'Dona Maria', papel_plataforma: 'owner' });
+    expect(estado.membro).toMatchObject({ org_id: org.id, papel: 'owner' });
+    expect(estado.convite?.aceito_em).not.toBeNull();
+  });
+
+  it('atribui o papel advisor a partir do convite, não do cadastro', async () => {
+    const admin = await createTestUser('admin-inv2@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'radiestesista@exemplo.com',
+      papelDestino: 'advisor',
+    });
+
+    const { userId } = await aceitarConvite({
+      token: url.split('/').pop()!,
+      nome: 'Advisor Um',
+      senha: 'senha-de-teste-123',
+    });
+
+    const papel = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ papel_plataforma: string }>(
+        `select papel_plataforma from public.users where id = $1`,
+        [userId],
+      );
+      return rows[0]!.papel_plataforma;
+    });
+
+    expect(papel).toBe('advisor');
+  });
+
+  it('recusa criação de organização por quem não é admin', async () => {
+    const ana = await createTestUser('ana-inv@exemplo.com', { nome: 'Ana' });
+
+    await expect(
+      criarOrganizacao(ctxCliente(ana.id), { nome: 'Empresa X', slug: 'empresa-x' }),
+    ).rejects.toThrow(/permissão/i);
+  });
+
+  it('recusa criação de convite por quem não é admin', async () => {
+    const ana = await createTestUser('ana-inv2@exemplo.com', { nome: 'Ana' });
+
+    await expect(
+      criarConvite(ctxCliente(ana.id), {
+        email: 'alguem@exemplo.com',
+        papelDestino: 'advisor',
+      }),
+    ).rejects.toThrow(/permissão/i);
+  });
+
+  it('recusa um token inválido', async () => {
+    // Token e nome precisam satisfazer o SCHEMA (min. 20 e 2 caracteres) para
+    // que a asserção exercite a mensagem de negócio "inválido ou expirado" —
+    // e não um ZodError de formato, que não bate no regex abaixo. Ver
+    // relatório da Tarefa 7: o plano original usava 'token-inventado' (15
+    // caracteres) e nome 'X' (1 caractere), os dois curtos demais para o
+    // próprio schema do módulo, e o teste falhava por um motivo estranho ao
+    // que o nome do teste descreve.
+    await expect(
+      aceitarConvite({
+        token: 'token-completamente-inventado-000000',
+        nome: 'Fulano',
+        senha: 'senha-de-teste-123',
+      }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('recusa um convite já aceito', async () => {
+    const admin = await createTestUser('admin-inv3@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'unico@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await aceitarConvite({ token, nome: 'Primeiro', senha: 'senha-de-teste-123' });
+
+    await expect(
+      aceitarConvite({ token, nome: 'Segundo', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('recusa um convite expirado', async () => {
+    const admin = await createTestUser('admin-inv4@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'atrasado@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await withServiceRole(async (c) => {
+      await c.query(`update public.invitations set expira_em = now() - interval '1 day'`);
+    });
+
+    await expect(
+      aceitarConvite({ token, nome: 'Atrasado', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/inválido|expirado/i);
+  });
+
+  it('registra as ações no log de auditoria', async () => {
+    const admin = await createTestUser('admin-inv5@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const org = await criarOrganizacao(ctxAdmin(admin.id), {
+      nome: 'Empresa Y',
+      slug: 'empresa-y',
+    });
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'y@exemplo.com',
+      papelDestino: 'owner',
+      orgId: org.id,
+    });
+    // Nome com 2+ caracteres — o schema de aceitarConvite exige min(2); ver
+    // nota de defeito do plano no teste "recusa um token inválido", acima.
+    await aceitarConvite({
+      token: url.split('/').pop()!,
+      nome: 'Yasmin',
+      senha: 'senha-de-teste-123',
+    });
+
+    const acoes = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ acao: string }>(
+        `select acao from public.audit_log order by id`,
+      );
+      return rows.map((r) => r.acao);
+    });
+
+    expect(acoes).toEqual([
+      'organizacao_criada',
+      'convite_criado',
+      'convite_aceito',
+    ]);
+  });
+
+  it('convite para e-mail que já tem conta falha e NÃO queima o convite', async () => {
+    const admin = await createTestUser('admin-inv6@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    await createTestUser('jaexiste@exemplo.com', { nome: 'Já Existe' });
+
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'jaexiste@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    await expect(
+      aceitarConvite({ token, nome: 'Tentativa', senha: 'senha-de-teste-123' }),
+    ).rejects.toThrow(/não foi possível criar o acesso/i);
+
+    // A compensação precisa ter devolvido o convite: uma falha aqui não pode
+    // deixar a pessoa sem link e sem recurso.
+    const aceitoEm = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ aceito_em: string | null }>(
+        `select aceito_em from public.invitations where email = 'jaexiste@exemplo.com'`,
+      );
+      return rows[0]!.aceito_em;
+    });
+    expect(aceitoEm).toBeNull();
+  });
+
+  it('duas aceitações simultâneas do mesmo token criam UM acesso só', async () => {
+    const admin = await createTestUser('admin-inv7@exemplo.com', { nome: 'Admin' });
+    await promoverAdmin(admin.id);
+    const { url } = await criarConvite(ctxAdmin(admin.id), {
+      email: 'corrida@exemplo.com',
+      papelDestino: 'advisor',
+    });
+    const token = url.split('/').pop()!;
+
+    // Nomes com 2+ caracteres — mesma nota de defeito do plano, acima.
+    const resultados = await Promise.allSettled([
+      aceitarConvite({ token, nome: 'Aa', senha: 'senha-de-teste-123' }),
+      aceitarConvite({ token, nome: 'Bb', senha: 'senha-de-teste-123' }),
+    ]);
+
+    expect(resultados.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+
+    const contas = await withServiceRole(async (c) => {
+      const { rows } = await c.query<{ n: string }>(
+        `select count(*)::text as n from public.users where email = 'corrida@exemplo.com'`,
+      );
+      return Number(rows[0]!.n);
+    });
+    expect(contas).toBe(1);
+  });
+});
