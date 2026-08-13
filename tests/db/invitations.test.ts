@@ -253,12 +253,34 @@ describe('convites', () => {
 
     expect(resultados.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
 
-    const contas = await withServiceRole(async (c) => {
-      const { rows } = await c.query<{ n: string }>(
+    const { contas, aceitoEm } = await withServiceRole(async (c) => {
+      const u = await c.query<{ n: string }>(
         `select count(*)::text as n from public.users where email = 'corrida@exemplo.com'`,
       );
-      return Number(rows[0]!.n);
+      const i = await c.query<{ aceito_em: string | null }>(
+        `select aceito_em from public.invitations where email = 'corrida@exemplo.com'`,
+      );
+      return { contas: Number(u.rows[0]!.n), aceitoEm: i.rows[0]!.aceito_em };
     });
     expect(contas).toBe(1);
+
+    // ESTA É A ASSERÇÃO QUE DISCRIMINA, e as duas acima não são.
+    //
+    // Sem a reivindicação atômica, as duas requisições passam pela checagem em
+    // memória, as duas marcam o convite como aceito, e só uma consegue criar o
+    // acesso — a unicidade de e-mail do Auth barra a outra. Até aqui tudo bate:
+    // uma cumprida, uma conta. Verificado neste banco removendo a cláusula
+    // `.is('aceito_em', null)`: "cumpridas: 1 | contas: 1" continua idêntico.
+    //
+    // O que muda é o que ninguém estava olhando. A requisição perdedora entra
+    // na compensação, não tem usuário para apagar, e executa a última linha
+    // dela: devolver o convite ao estado não usado. Ou seja, ela REABRE um
+    // convite cujo acesso já foi criado — e a próxima pessoa que usar o link
+    // esbarra em "e-mail já cadastrado", que dispara a compensação de novo,
+    // reabrindo outra vez. Convite eternamente aberto e eternamente inútil,
+    // sem nada nos logs explicando por quê.
+    //
+    // Com a cláusula, a perdedora sai antes de criar ou compensar coisa alguma.
+    expect(aceitoEm).not.toBeNull();
   });
 });

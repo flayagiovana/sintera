@@ -21,7 +21,7 @@ export async function createServerClient() {
               cookieStore.set(name, value, options);
             }
           } catch {
-            // Chamado de um Server Component: o middleware já renova a sessão.
+            // Chamado de um Server Component: o proxy já renova a sessão.
           }
         },
       },
