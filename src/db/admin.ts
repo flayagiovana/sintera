@@ -1,21 +1,25 @@
+import 'server-only'; // Impede que este módulo entre no bundle do navegador.
 import { createClient } from '@supabase/supabase-js';
 import { env } from '@/lib/env.server';
 
 /**
  * ⚠️ Cliente com service_role. IGNORA row level security.
  *
- * Este é o ÚNICO arquivo autorizado a instanciá-lo.
+ * Este é o ÚNICO arquivo autorizado a instanciá-lo. A partir da Tarefa 8,
+ * isso é aplicado por três guardas independentes, não só por disciplina:
  *
- * ⚠️ HOJE ISSO É DISCIPLINA, NÃO GUARDA. `CLAUDE.md` e
- * `docs/SECURITY_PRIVACY.md` dizem que usar `service_role` fora daqui é "erro
- * de lint" — e não é, ainda: `tests/security/admin-import.test.ts` não existe e
- * `eslint.config.mjs` não tem regra de import restrito. Uma versão anterior
- * deste comentário afirmava que a allowlist já estava naquele arquivo, o que
- * era simplesmente falso. Construir as duas guardas é a Tarefa 8; até lá, nada
- * automático impede um módulo novo de importar daqui e passar por cima da RLS.
+ * 1. `import 'server-only'` acima — o bundler falha se este módulo (ou
+ *    `@/lib/env.server`) entrar num bundle de cliente. É a única guarda
+ *    transitiva: pega até import indireto.
+ * 2. `no-restricted-imports` em `eslint.config.mjs` — erro de lint imediato
+ *    para qualquer import direto de `@/db/admin` fora da allowlist.
+ * 3. `tests/security/admin-import.test.ts` — a allowlist explícita e
+ *    legível, testada no CI, que também pega import dinâmico/`require`.
  *
- * Quem importa hoje, conferido à mão: src/modules/admin/organizations.ts e
- * src/modules/auth/invitations.ts.
+ * Allowlist atual: src/db/admin.ts (este arquivo),
+ * src/modules/admin/organizations.ts e src/modules/auth/invitations.ts.
+ * As três guardas e esta lista precisam contar a mesma história — acrescentar
+ * um módulo é decisão de segurança, feita nos três lugares de propósito.
  *
  * Toda consulta feita por aqui DEVE filtrar org_id explicitamente.
  */

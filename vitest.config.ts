@@ -19,6 +19,12 @@ export default defineConfig({
     fileParallelism: false,
   },
   resolve: {
-    alias: { '@': resolve(__dirname, 'src') },
+    alias: {
+      '@': resolve(__dirname, 'src'),
+      // `server-only` é um marcador de tempo de build (ver comentário em
+      // tests/stubs/server-only.ts). Sob Vitest, sem empacotador, o pacote
+      // real lançaria mesmo em código de servidor legítimo.
+      'server-only': resolve(__dirname, 'tests/stubs/server-only.ts'),
+    },
   },
 });

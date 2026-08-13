@@ -1,3 +1,4 @@
+import 'server-only'; // Impede que este módulo entre no bundle do navegador.
 import { parseEnv, type Env } from '@/lib/env';
 
 /**
