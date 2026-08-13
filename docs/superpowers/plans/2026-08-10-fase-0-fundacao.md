@@ -3482,6 +3482,189 @@ git commit -m "feat(auth): convites por e-mail com papel atribuído server-side 
 
 ---
 
+## Task 7b: Tela de administração — o gesto que a Fase 0 existe para permitir
+
+**Por que esta tarefa existe.** O critério de aceite da Fase 0 é *"Admin cria
+organização e convida um empresário; o convite chega por e-mail e o cadastro
+funciona."* Depois da Tarefa 7, a segunda metade está de pé e a primeira só
+existe como função exportada sem rota, sem tela e sem chamador em `src/` — para
+convidar alguém, a fundadora teria de rodar um arquivo de teste. Autorizada
+explicitamente pela fundadora em 2026-08-13.
+
+**Files:**
+- Create: `supabase/migrations/0005_invitation_revocation.sql`
+- Create: `src/app/(app)/admin/page.tsx`, `src/app/(app)/admin/actions.ts`,
+  `src/app/(app)/admin/formularios.tsx`
+- Modify: `src/modules/auth/invitations.ts` (`revogarConvite`, `listarConvites`,
+  e o aceite passa a recusar convite revogado)
+- Modify: `src/modules/admin/organizations.ts` (`listarOrganizacoes`)
+- Modify: `src/app/(app)/layout.tsx` (link para /admin, só para admin)
+- Test: `tests/db/invitations.test.ts` (revogação), `tests/auth/admin-guard.test.ts`
+
+---
+
+- [ ] **Step 1: Migration da revogação**
+
+`supabase/migrations/0005_invitation_revocation.sql`:
+
+```sql
+-- Revogar NÃO apaga a linha. Um convite revogado é evidência: quem convidou
+-- quem, quando, e que foi cancelado. Apagar destruiria o rastro que o
+-- audit_log referencia por id.
+alter table public.invitations
+  add column revogado_em  timestamptz,
+  add column revogado_por uuid references public.users (id);
+
+comment on column public.invitations.revogado_em is
+  'Quando o convite foi cancelado. Linha preservada de propósito: é evidência.';
+```
+
+Não há grant novo: `authenticated` já tem `select` na tabela inteira, e a
+política continua sendo `is_admin()`.
+
+- [ ] **Step 2: O aceite passa a recusar convite revogado**
+
+Em `aceitarConvite`, duas mudanças:
+
+1. Incluir `revogado_em` no `select`, e no cálculo de `invalido`:
+   `convite.revogado_em !== null` entra na mesma disjunção — **mesma mensagem
+   genérica**, sem distinguir revogado de expirado de inexistente.
+2. Na reivindicação atômica, acrescentar `.is('revogado_em', null)` ao lado do
+   `.is('aceito_em', null)`. Sem isso existe uma janela real: a checagem em
+   memória passa, a revogação acontece, e o convite revogado ainda é aceito. É
+   exatamente a razão pela qual a reivindicação existe — quem decide é o
+   Postgres, não a aplicação.
+
+- [ ] **Step 3: `revogarConvite` e as funções de leitura**
+
+Em `src/modules/auth/invitations.ts`:
+
+```ts
+export async function revogarConvite(
+  ctx: AuthContext,
+  input: { conviteId: string },
+): Promise<void>
+```
+
+- Recusa se `ctx.role !== 'admin'`, com a mesma frase das outras funções.
+- Valida `conviteId` como uuid por Zod.
+- Revoga com **reivindicação atômica**, pelo mesmo motivo do aceite:
+  `.eq('id', ...).is('aceito_em', null).is('revogado_em', null).select('id').maybeSingle()`.
+  Se não afetou linha, lançar `'Convite não encontrado, já aceito ou já revogado.'`
+  Aqui a mensagem PODE ser específica: quem chama já é admin autenticado.
+- Grava `revogado_por: ctx.userId`.
+- Auditoria `convite_revogado` **verificada**; se ela falhar, desfaz a revogação
+  (volta as duas colunas a null) e lança. Mesma regra da Tarefa 7: ação sensível
+  sem rastro é falha, não sucesso.
+
+```ts
+export async function listarConvites(ctx: AuthContext): Promise<Convite[]>
+export async function listarOrganizacoes(ctx: AuthContext): Promise<Org[]>  // organizations.ts
+```
+
+**Leitura NÃO usa `createAdminClient()`.** Use o cliente que respeita RLS
+(`createServerClient()` de `@/db/client`). As políticas já restringem: convites
+só para `is_admin()`, organizações para membros ou admin. Ler pela RLS faz a
+política ser exercitada de verdade em produção, em vez de ficar sendo afirmada
+só por teste — e se um dia a política quebrar, a tela some em vez de vazar.
+Escrita continua por `service_role`, porque criar organização e conceder papel
+não têm política que permita.
+
+- [ ] **Step 4: As server actions**
+
+`src/app/(app)/admin/actions.ts`, com `'use server'` no topo.
+
+**A REGRA MAIS IMPORTANTE DESTA TAREFA:** cada action chama `requireAuth()` por
+conta própria e verifica `ctx.role === 'admin'` antes de qualquer coisa. Uma
+server action é um ENDPOINT — alcançável por requisição direta, independente da
+tela que a renderizou. Guardar só a página seria teatro: bastaria descobrir o id
+da action. O `ctx` nunca vem do cliente, nem por argumento, nem por campo de
+formulário, nem por props.
+
+Três actions, todas com a assinatura de `useActionState`
+(`(anterior, formData) => Promise<{ erro: string; ok?: string }>`):
+`criarOrganizacaoAction`, `criarConviteAction`, `revogarConviteAction`.
+
+Erros seguem o padrão de `src/auth/convite-actions.ts`: `ZodError` devolve a
+mensagem do primeiro issue; erro conhecido devolve a própria mensagem (aqui o
+destinatário é admin autenticado, então pode ser específica); qualquer outra
+coisa vira frase genérica com `console.error` no servidor.
+
+`revalidatePath('/admin')` ao final de cada uma que deu certo.
+
+- [ ] **Step 5: A tela**
+
+`src/app/(app)/admin/page.tsx` — Server Component:
+
+```ts
+const ctx = await requireAuth();
+if (ctx.role !== 'admin') notFound();
+```
+
+`notFound()` e não `redirect('/')`: para quem não é admin, a área administrativa
+não existe. Não confirma nem nega que exista.
+
+Conteúdo em português, seguindo o vocabulário do produto (`PRODUCT_BRIEF.md`:
+caloroso, sofisticado, simples — nunca SaaS genérico, nunca esotérico):
+- Formulário "Nova organização" (nome, slug).
+- Formulário "Convidar" (e-mail; papel: Empresário / Advisor; organização,
+  exigida só para empresário — `<select>` alimentado por `listarOrganizacoes`).
+- Lista "Convites pendentes": e-mail, papel, organização, prazo, e botão
+  "Revogar". Convites aceitos ou revogados aparecem em seção separada, apagados
+  visualmente, com o estado escrito — **nunca somem da tela sem explicação**.
+
+`src/app/(app)/admin/formularios.tsx` é `'use client'` com `useActionState`,
+espelhando `src/app/login/page.tsx` (erro em `role="alert"`, botão com estado
+pendente).
+
+**A URL do convite aparece na tela depois de criado**, com aviso de que é o
+único momento em que ela é exibida — o banco guarda só o hash, o token não é
+recuperável depois.
+
+- [ ] **Step 6: Link no layout**
+
+Em `src/app/(app)/layout.tsx`, mostrar "Administração" apenas quando
+`ctx.role === 'admin'`. Esconder o link é conveniência; as guardas são o
+`notFound()` do Step 5 e a verificação dentro de cada action.
+
+- [ ] **Step 7: Testes**
+
+Em `tests/db/invitations.test.ts`:
+- Revogar impede o aceite — e a mensagem é a genérica de sempre.
+- Revogar convite já aceito falha e **não** desfaz o aceite.
+- Não-admin não revoga.
+- A revogação é auditada como `convite_revogado`.
+
+Criar `tests/auth/admin-guard.test.ts`: para cada função de admin
+(`criarOrganizacao`, `criarConvite`, `revogarConvite`, `listarConvites`,
+`listarOrganizacoes`), um contexto com `role: 'owner'` e outro com
+`role: 'advisor'` são recusados. É uma varredura sobre uma lista explícita —
+acrescentar função de admin nova sem acrescentá-la aqui é exatamente o
+esquecimento que este arquivo existe para pegar, então **deixe isso escrito num
+comentário no topo do arquivo.**
+
+**Prove que cada guarda não é vazia:** remova a checagem `ctx.role !== 'admin'`
+de uma das funções, confirme que o teste acusa, cole a mensagem no relatório, e
+reverta.
+
+- [ ] **Step 8: Verificar o fluxo completo no navegador**
+
+Promova um usuário a admin por SQL, entre, e faça o percurso inteiro pela tela:
+criar organização → convidar → copiar a URL → abrir em janela anônima → criar
+senha → entrar → confirmar "Papel: owner · Organizações vinculadas: 1".
+
+Depois: criar outro convite e **revogá-lo**; abrir a URL dele e confirmar que
+mostra "Convite inválido ou expirado." sem derrubar a página.
+
+E o que mais importa: entrar como um usuário `owner` comum e pedir `/admin`.
+Expected: **404**.
+
+- [ ] **Step 9: Rodar tudo e commitar**
+
+`npm run lint && npm run typecheck && npm run test && npm run build` — os quatro.
+
+---
+
 ## Task 8: Guardas de segredo
 
 **Files:**
