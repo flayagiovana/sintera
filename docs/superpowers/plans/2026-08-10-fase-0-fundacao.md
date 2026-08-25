@@ -4077,6 +4077,16 @@ Ambos são acionados por ela, não pelo agente.
 > **em paralelo** com o job que aplica as migrations. Existe uma janela de segundos em
 > que código novo fala com banco velho.
 >
+> **7. A tabela de secrets do CI e a porta local estão erradas.** O plano manda
+> guardar `CI_ANON_KEY_PLACEHOLDER` e `CI_SERVICE_KEY_PLACEHOLDER` como *secrets*
+> do GitHub. Mas esses dois valores são **iscas, não credenciais**: escondê-los
+> esconderia de quem revisa o código o único valor que prova que o scanner está
+> procurando alguma coisa, e um secret esquecido viraria string vazia — build
+> vermelho por variável inválida, que é pior que verde. Vão à vista no workflow.
+> E `http://127.0.0.1:54321` está errado: `supabase/config.toml` usa a porta
+> **54331**. Em vez de corrigir o número, a URL do build passa a apontar para o
+> vazio de propósito — ver o comentário em `ci.yml`.
+>
 > **Contagem de testes esperada:** 90, não 49.
 
 **Files:**

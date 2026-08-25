@@ -60,16 +60,34 @@ jobs:
         # O scan roda como `postbuild` — quem falha é o build, exatamente como
         # o critério de aceite da Fase 0 exige.
         #
-        # A URL é o Supabase local que subiu neste job, real e acessível. As
-        # DUAS chaves são falsas de propósito: o build não precisa de acesso a
-        # dado nenhum, nenhuma credencial verdadeira circula no pipeline de
-        # verificação, e o valor falso de SERVICE_ROLE é justamente o que o
-        # scanner caça no bundle. Se ele aparecer, o vazamento é real.
+        # A URL aponta de propósito para o vazio (porta 9, descarte). Isso é uma
+        # asserção, não um atalho: neste produto NENHUMA página pode buscar dado
+        # em tempo de build. Toda tela é por usuário e por organização, sob RLS —
+        # uma busca em build rodaria sem sessão nenhuma. Verificado: o build
+        # completa com a porta morta. Se um dia falhar aqui com erro de conexão,
+        # a leitura certa não é "conserta a URL do CI": é que alguém acrescentou
+        # busca de dados em tempo de build, e é isso que precisa sair.
+        #
+        # As DUAS chaves abaixo são falsas por construção — não são credenciais,
+        # são iscas. Ficam à vista, e não em `secrets`, de propósito:
+        #
+        # - o build não acessa dado nenhum, então nenhuma credencial verdadeira
+        #   precisa circular no pipeline de verificação;
+        # - o valor de SERVICE_ROLE é exatamente o que o scanner caça dentro de
+        #   .next. Escondê-lo num `secret` esconderia de quem revisa o código a
+        #   única coisa que prova que a guarda está mesmo procurando algo;
+        # - um `secret` esquecido viraria string vazia, e o build falharia por
+        #   variável inválida — vermelho pelo motivo errado, que é pior do que
+        #   verde.
+        #
+        # Se qualquer uma destas duas linhas aparecer no bundle, o vazamento é
+        # real: significa que aquele caminho de código teria carregado a chave
+        # de verdade em produção.
         run: npm run build
         env:
-          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.CI_ANON_KEY_PLACEHOLDER }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.CI_SERVICE_KEY_PLACEHOLDER }}
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:9
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: isca-de-ci-anon-nao-abre-porta-nenhuma-3f7c1a9e
+          SUPABASE_SERVICE_ROLE_KEY: isca-de-ci-service-role-nao-abre-porta-nenhuma-8d2b6e04
           EMAIL_DRIVER: console
           EMAIL_FROM: Sintera <ci@exemplo.com>
           APP_URL: http://localhost:3000
