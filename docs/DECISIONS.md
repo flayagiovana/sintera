@@ -222,3 +222,55 @@ uma fonte de imprecisão sem benefício no MVP.
 
 **Consequência.** Reavaliar quando o histórico de Casos por organização crescer o
 suficiente para não caber no prompt.
+
+---
+
+## ADR-017 — O CI é a única porta para produção
+**2026-08-25 · Aceita**
+
+**Contexto.** Toda a Fase 0 é infraestrutura de segurança: RLS em toda tabela, matriz de
+isolamento entre organizações, confinamento do `service_role`, bloqueio cego entre
+advisors. Noventa testes que provam essas coisas não valem nada se for possível publicar
+sem rodá-los. Uma suíte que ninguém é obrigado a rodar é documentação, não garantia.
+
+**Decisão.** GitHub Actions roda, contra um Postgres real, lint, typecheck, a suíte
+inteira e o build. `main` é protegida: só recebe merge por Pull Request com o job
+`verificar` verde. As migrations de produção são um job separado, que só existe em push
+para `main` e só depois da verificação passar.
+
+**Motivo.** O CI é o que transforma "temos testes de isolamento" em "é impossível publicar
+sem eles". A diferença entre as duas frases é o projeto inteiro.
+
+**Consequência.** Cada execução leva alguns minutos por causa do `supabase start` — por
+isso o CI sobe apenas db, auth, rest e kong, e não a pilha completa. Nenhum merge com
+tabela sem RLS, sem política, ou com segredo no bundle chega a produção.
+
+**Sobre o scan de segredos.** Ele roda como `postbuild`, e não como um passo à parte do
+CI. O critério de aceite da Fase 0 diz *"o build falha se houver"* — e um passo separado
+de CI não é o build falhando: é outra coisa falhando depois. Como `postbuild`, a mesma
+garantia vale no CI, na Vercel e na máquina de quem desenvolve, pelo mesmo mecanismo e sem
+ninguém precisar lembrar. Verificado por quebra deliberada: com a chave real colada num
+componente de cliente, `npm run build` sai com código 1 e aponta o arquivo em
+`.next/static/chunks/`.
+
+---
+
+## ADR-018 — O servidor executa em São Paulo, e isso é versionado
+**2026-08-25 · Aceita**
+
+**Contexto.** O ADR-001 colocou o banco em São Paulo, e `SECURITY_PRIVACY.md` declara
+"Residência dos dados: banco em São Paulo". Mas quem lê o banco a cada requisição é o
+servidor da aplicação, e a Vercel escolhe a região dele por conta própria — por padrão,
+fora do Brasil. Dados de clientes atravessariam o Atlântico a cada página carregada, com o
+documento de privacidade dizendo o contrário.
+
+**Decisão.** `vercel.json` com `"regions": ["gru1"]`, e `engines.node` em `package.json`
+para fixar a faixa de versão do Node.
+
+**Motivo.** Ambas as coisas são clicáveis no painel da Vercel. Preferimos o arquivo porque
+**configuração de painel não aparece em revisão de código** e ninguém descobre que ela
+mudou. No arquivo, mudar a residência dos dados vira um diff.
+
+**Consequência.** Latência um pouco maior para acessos fora do Brasil — irrelevante para
+um piloto com empresários brasileiros. Se um dia houver clientes noutro país, a decisão
+precisa ser reaberta junto com a política de privacidade, não separadamente.

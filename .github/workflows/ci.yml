@@ -1,0 +1,106 @@
+name: CI
+
+# Este arquivo é a razão de existir dos testes de isolamento. Uma suíte que
+# prova que a Org A não lê a Org B só tem valor se for impossível publicar sem
+# ela — e é isto aqui que converte a intenção em garantia.
+#
+# Em nenhum job instalamos a CLI do Supabase por action. Ela já é uma
+# devDependency com versão travada no package-lock, e `npm ci` a coloca no PATH
+# dos scripts. Instalar uma segunda "latest" por fora significaria `supabase
+# start` rodando numa versão e `npx supabase status` noutra, dentro do mesmo
+# job — e, no caso das migrations, deixaria a versão que escreve no banco de
+# produção mudando sozinha de uma noite para a outra.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Um push novo cancela a verificação anterior do mesmo branch. Em `main` isso
+# NÃO se aplica ao job de migrations: ver `concurrency` do job `migrar`.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # Mesma versão da máquina onde os 90 testes foram verificados.
+          # `engines` em package.json mantém a Vercel na mesma faixa.
+          node-version: 24
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Subir o Postgres e gerar .env.test
+        # Mesmo script do desenvolvimento local: sobem apenas db, auth, rest e
+        # kong. Os testes não usam realtime, storage nem edge functions, e cada
+        # contêiner a menos é um minuto a menos por execução.
+        run: npm run db:start:lean
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Testes
+        # Inclui a varredura de catálogo (toda tabela com RLS), a matriz de
+        # isolamento entre organizações e o ciclo de vida do convite.
+        run: npm run test
+
+      - name: Build e scan de segredos
+        # O scan roda como `postbuild` — quem falha é o build, exatamente como
+        # o critério de aceite da Fase 0 exige.
+        #
+        # A URL é o Supabase local que subiu neste job, real e acessível. As
+        # DUAS chaves são falsas de propósito: o build não precisa de acesso a
+        # dado nenhum, nenhuma credencial verdadeira circula no pipeline de
+        # verificação, e o valor falso de SERVICE_ROLE é justamente o que o
+        # scanner caça no bundle. Se ele aparecer, o vazamento é real.
+        run: npm run build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.CI_ANON_KEY_PLACEHOLDER }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.CI_SERVICE_KEY_PLACEHOLDER }}
+          EMAIL_DRIVER: console
+          EMAIL_FROM: Sintera <ci@exemplo.com>
+          APP_URL: http://localhost:3000
+
+  migrar:
+    needs: verificar
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    # Sem `cancel-in-progress`: uma migration interrompida no meio deixaria o
+    # banco de produção num estado que ninguém escreveu. Dois pushes seguidos
+    # esperam na fila, um de cada vez.
+    concurrency:
+      group: migrar-producao
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Aplicar migrations em produção
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          npx supabase link --project-ref ${{ secrets.SUPABASE_PROJECT_REF }}
+          npx supabase db push

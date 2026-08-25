@@ -185,3 +185,50 @@ JavaScript) troca uma exposição por outra e complica o fluxo.
 **Condição de pagamento.** Reavaliar se o volume de convites crescer, ou se algum
 provedor de log passar a reter conteúdo de URL por muito tempo. A Tarefa 9 precisa
 garantir `EMAIL_DRIVER=resend` em produção, o que fecha a via do log da aplicação.
+
+### 2026-08-25 — em `main`, o código novo chega antes das migrations
+
+**O que é.** Um push para `main` dispara duas coisas independentes: a Vercel
+publica o código novo, e o job `migrar` aplica as migrations no Supabase de
+produção. Ninguém espera pelo outro. Existe uma janela — segundos a poucos
+minutos, dependendo de qual termina primeiro — em que código novo conversa com
+um banco que ainda não tem a coluna que ele espera. O sintoma seria erro de
+consulta em produção, não vazamento: a RLS continua valendo para o schema que
+existe.
+
+**Por que aceitamos.** Fechar isso exige desligar a integração git da Vercel e
+passar a publicar a partir do próprio CI, depois das migrations — mais uma peça
+móvel, mais um segredo no pipeline, e uma forma de publicar que a fundadora não
+consegue inspecionar pelo painel. No estado atual, a única pessoa que usa
+produção é ela, e cada publicação é deliberada.
+
+**O que isso significa hoje.** A regra prática é a de sempre em banco de dados:
+migrations aditivas. Acrescentar coluna e tabela é seguro nesta janela; remover
+ou renomear não é. Enquanto esta dívida existir, uma migration destrutiva em
+`main` precisa ser feita em dois passos, em dois deploys.
+
+**Condição de pagamento.** Quando houver empresários reais em produção, ou na
+primeira vez que uma migration precisar remover ou renomear algo. O que falta:
+`vercel deploy --prod` como último passo do job `migrar`, com a integração git
+desligada.
+
+### 2026-08-25 — o CI verifica, mas ninguém verifica o CI
+
+**O que é.** O workflow em `.github/workflows/ci.yml` não tem teste. Se um dia
+alguém escrever `npm run tests` em vez de `npm run test`, ou o passo do build
+perder a variável de ambiente que o scanner procura, o job pode ficar **verde
+sem ter verificado nada** — e verde é exatamente o sinal em que todo o resto
+confia.
+
+**Por que aceitamos.** A verificação certa é a do Step 4 do plano: abrir um PR
+com uma tabela sem RLS de propósito e confirmar que o CI **recusa**. Isso exige
+o repositório publicado no GitHub, que ainda não existe. Não é uma dívida de
+código — é um passo de verificação represado por uma conta.
+
+**O que isso significa hoje.** Até esse PR de teste existir, "o CI bloqueia
+publicação" é uma expectativa razoável, não um fato observado. Nesta conversa
+todos os comandos que o workflow invoca foram rodados um a um nesta máquina e
+passaram; o que não foi observado é o GitHub rodando-os e reprovando.
+
+**Condição de pagamento.** No mesmo dia em que o repositório for publicado —
+antes de qualquer merge em `main`.

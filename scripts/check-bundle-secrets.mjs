@@ -1,8 +1,34 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ALVO = '.next';
+
+/**
+ * Este script roda como `postbuild`: `npm run build` falha se um segredo vazar.
+ *
+ * Por isso ele precisa achar os segredos sozinho, nos três lugares onde o build
+ * acontece. Na Vercel e no CI eles vêm do ambiente. Na máquina de quem
+ * desenvolve, vivem em `.env.local` — que o Next carrega para si, mas não para
+ * um processo Node separado. Sem esta leitura, `npm run build` local abortaria
+ * dizendo que não há segredo para procurar, e a guarda viraria estorvo diário
+ * até alguém desligá-la.
+ *
+ * O ambiente sempre vence o arquivo: no CI, o valor injetado no passo de build é
+ * exatamente o que o scanner deve caçar.
+ */
+function carregarEnvLocal(caminho = '.env.local') {
+  if (!existsSync(caminho)) return;
+  for (const linha of readFileSync(caminho, 'utf8').split(/\r?\n/)) {
+    const m = linha.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    const [, nome, bruto] = m;
+    if (process.env[nome] !== undefined) continue;
+    process.env[nome] = bruto.trim().replace(/^(['"])(.*)\1$/, '$2');
+  }
+}
+
+carregarEnvLocal();
 
 /**
  * Variáveis cujo VALOR jamais pode aparecer em código enviado ao navegador.

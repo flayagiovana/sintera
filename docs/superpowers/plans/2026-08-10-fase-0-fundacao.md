@@ -4032,9 +4032,57 @@ Ambos são acionados por ela, não pelo agente.
 
 ## Task 9: Integração contínua e deploy
 
+> ### Emenda de 2026-08-25 — o plano envelheceu em seis pontos
+>
+> Escrito em 10/08, antes das Tarefas 5 a 8 existirem. Onde o texto abaixo divergir
+> desta emenda, **vale a emenda**.
+>
+> **1. O trabalho não está em `main`.** Está no branch `fase-0-fundacao`, e não há
+> remoto. O Step 1 manda `git push -u origin main`; o correto é publicar o branch e
+> abrir um Pull Request para `main`. Isso não é formalidade: é o PR que faz o job
+> `verificar` rodar **antes** de qualquer coisa tocar `main`. Empurrar direto para
+> `main` publicaria dez dias de trabalho sem que o CI jamais tivesse opinado.
+>
+> **2. São seis migrations, não quatro.** 0005 (revogação de convite) e 0006
+> (reivindicação) nasceram depois. Todo lugar que diz "as quatro migrations" está
+> errado.
+>
+> **3. `middleware.ts` não existe mais.** Virou `src/proxy.ts` na Tarefa 7.
+>
+> **4. O scan de segredos vira `postbuild`, não um passo separado de CI.** O critério
+> de aceite da Fase 0 diz *"o build falha se houver"* — e um passo separado de CI não
+> é o build falhando: é outra coisa passando a falhar depois. Ligado como `postbuild`,
+> a mesma garantia vale no CI, **na Vercel** e na máquina da fundadora, pelo mesmo
+> mecanismo. Para isso o scanner passa a carregar `.env.local` quando existir; sem
+> isso ele abortaria localmente por não ter segredo nenhum para procurar.
+>
+> Isso fecha o único critério de aceite da Fase 0 que a Tarefa 8 deixou explicitamente
+> em aberto.
+>
+> **5. Falta fixar a região de execução.** `docs/SECURITY_PRIVACY.md` promete banco em
+> São Paulo, mas nada hoje impede a Vercel de executar o servidor noutro continente,
+> lendo dados de clientes a cada requisição. Acrescentar `vercel.json` com
+> `"regions": ["gru1"]` — versionado, não clicado no painel, porque configuração de
+> painel não aparece em revisão de código.
+>
+> **6. O Step 9 destruiria trabalho real.** Ele manda *substituir* a seção de dívidas
+> de `docs/BACKLOG.md` por uma tabela de cinco linhas escrita em 10/08 — quando
+> nenhuma dessas dívidas existia ainda. Hoje a seção tem cinco registros detalhados,
+> escritos a partir de defeitos reais, e duas linhas daquela tabela já são **falsas**:
+> o painel do admin virou tela na Tarefa 7b, e o parágrafo sobre limite de login foi
+> corrigido desde então (o limite por IP do Supabase não protege contra varredura
+> distribuída). O Step 9 passa a ser **acrescentar**, nunca substituir.
+>
+> **Dívida nova a registrar nesta tarefa:** em `main`, a Vercel publica o código novo
+> **em paralelo** com o job que aplica as migrations. Existe uma janela de segundos em
+> que código novo fala com banco velho.
+>
+> **Contagem de testes esperada:** 90, não 49.
+
 **Files:**
-- Create: `.github/workflows/ci.yml`
-- Modify: `docs/DECISIONS.md` (registrar ADR-017)
+- Create: `.github/workflows/ci.yml`, `vercel.json`
+- Modify: `scripts/check-bundle-secrets.mjs` (carregar `.env.local`), `package.json`
+  (`postbuild`), `docs/DECISIONS.md` (ADR-017), `docs/BACKLOG.md` (acrescentar)
 
 **Interfaces:**
 - Consumes: todos os scripts de `package.json` e os testes das tarefas anteriores.
